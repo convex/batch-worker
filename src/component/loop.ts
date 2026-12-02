@@ -1,6 +1,6 @@
 import { v, type Value } from "convex/values";
 import type { FunctionHandle } from "convex/server";
-import { internalMutation, type MutationCtx } from "./functions.js";
+import { internalMutation } from "./functions.js";
 import {
   continueRunning,
   getWorker,
@@ -97,21 +97,26 @@ export const loop = internalMutation({
       return;
     }
 
-    // ── Just in case the "real" query shows work. ——
-    // This is to capture races in going to idle just after a racing ping.
-    if (await confirmHasWork(ctx, queryRef, queryArgs)) {
+    // ── Confirm with a real (dependency-taking) read before going idle. ──
+    // Captures races with concurrent writes: both work due right now and an
+    // updated `timeoutMs` (e.g. a newly inserted future item that the stale
+    // snapshot didn't see yet).
+    const confirm = await ctx.runQuery(queryRef, queryArgs);
+    if (confirm && "batch" in confirm) {
       ctx.log.warn(`[loop] ${worker.name} snapshot query mismatch`);
       await continueRunning(ctx, worker, 0);
       return;
     }
 
-    // ── The query told us when to try again. ──
+    // ── The confirming query told us when to try again. ──
+    const confirmPollIntervalMs =
+      confirm?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     const idleTimeoutMs =
-      result?.kind === "idle" ? result.timeoutMs : undefined;
+      confirm?.kind === "idle" ? confirm.timeoutMs : undefined;
     if (idleTimeoutMs != null) {
       if (
         idleTimeoutMs <= RUNNING_THRESHOLD_MS ||
-        idleTimeoutMs <= pollIntervalMs
+        idleTimeoutMs <= confirmPollIntervalMs
       ) {
         // May as well stay running.
         await continueRunning(ctx, worker, idleTimeoutMs);
@@ -127,18 +132,3 @@ export const loop = internalMutation({
     ctx.log.debug(`[loop] "${name}" → idle`);
   },
 });
-
-/** A real (dependency-taking) read of the work query. */
-async function confirmHasWork(
-  ctx: MutationCtx,
-  queryRef: FunctionHandle<
-    "query",
-    BatchQueryArgs<Value>,
-    BatchResult<Value, Value>
-  >,
-  queryArgs: BatchQueryArgs<Value>,
-): Promise<boolean> {
-  const confirm = await ctx.runQuery(queryRef, queryArgs);
-  // Match the snapshot path's detection: a result with a `batch` is work.
-  return !!confirm && "batch" in confirm;
-}
