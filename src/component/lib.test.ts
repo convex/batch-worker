@@ -19,6 +19,7 @@ import {
   ensureMonitored,
   getWorker,
   getOrCreateWorkerState,
+  goIdle,
   scheduleWaiting,
   start,
 } from "./kick.js";
@@ -474,5 +475,216 @@ describe("worker component", () => {
     expect((await t.query(api.lib.status, { name: "b" }))?.kind).toBe(
       "running",
     );
+  });
+
+  describe("ping with runBy", () => {
+    test("creates a new worker idle and schedules for runBy when far in the future", async () => {
+      const t = convexTest(schema, modules);
+      const runBy = Date.now() + 60_000;
+      await t.mutation(api.lib.ping, pingArgs({ runBy }));
+
+      const worker = await run(t, (ctx) => getWorker(ctx, ""));
+      assert(worker);
+      expect(worker.status.kind).toBe("idle");
+      const state = await run(t, (ctx) => getOrCreateWorkerState(ctx, worker));
+      assert(state.runnerId);
+      const runner = await run(t, (ctx) =>
+        ctx.db.system.get("_scheduled_functions", state.runnerId!),
+      );
+      expect(runner?.state.kind).toBe("pending");
+      expect(runner?.scheduledTime).toBe(runBy);
+    });
+
+    test("is a no-op when a sleeping worker is already scheduled at or before runBy", async () => {
+      const t = convexTest(schema, modules);
+      await t.mutation(api.lib.ping, pingArgs());
+      await run(t, async (ctx) => {
+        const w = await getWorker(ctx, "");
+        assert(w);
+        await scheduleWaiting(ctx, w, 60_000);
+      });
+      const before = await run(t, async (ctx) =>
+        getOrCreateWorkerState(ctx, (await getWorker(ctx, ""))!),
+      );
+
+      // New work is due 5 minutes out, after the existing 60s wake-up.
+      await t.mutation(
+        api.lib.ping,
+        pingArgs({ runBy: Date.now() + 5 * 60_000 }),
+      );
+
+      const worker = await run(t, (ctx) => getWorker(ctx, ""));
+      const after = await run(t, (ctx) => getOrCreateWorkerState(ctx, worker!));
+      expect(worker!.status.kind).toBe("idle");
+      expect(after!.generation).toBe(before!.generation);
+      expect(after!.runnerId).toBe(before!.runnerId);
+    });
+
+    test("pulls a sleeping worker earlier without waking it immediately", async () => {
+      const t = convexTest(schema, modules);
+      await t.mutation(api.lib.ping, pingArgs());
+      await run(t, async (ctx) => {
+        const w = await getWorker(ctx, "");
+        assert(w);
+        await scheduleWaiting(ctx, w, 60 * 60_000);
+      });
+      const before = await run(t, async (ctx) =>
+        getOrCreateWorkerState(ctx, (await getWorker(ctx, ""))!),
+      );
+
+      const earlier = Date.now() + 10 * 60_000;
+      await t.mutation(api.lib.ping, pingArgs({ runBy: earlier }));
+
+      const worker = await run(t, (ctx) => getWorker(ctx, ""));
+      const after = await run(t, (ctx) => getOrCreateWorkerState(ctx, worker!));
+      expect(worker!.status.kind).toBe("idle");
+      expect(after!.generation > before!.generation).toBe(true);
+      expect(after!.runnerId).not.toBe(before!.runnerId);
+      const oldRunner = await run(t, (ctx) =>
+        ctx.db.system.get("_scheduled_functions", before!.runnerId!),
+      );
+      expect(oldRunner?.state.kind).toBe("canceled");
+      const newRunner = await run(t, (ctx) =>
+        ctx.db.system.get("_scheduled_functions", after!.runnerId!),
+      );
+      expect(newRunner?.state.kind).toBe("pending");
+      expect(newRunner?.scheduledTime).toBe(earlier);
+    });
+
+    test("schedules directly for runBy when the worker is fully idle", async () => {
+      const t = convexTest(schema, modules);
+      await t.mutation(api.lib.ping, pingArgs());
+      await run(t, async (ctx) => {
+        const w = await getWorker(ctx, "");
+        assert(w);
+        const s = await getOrCreateWorkerState(ctx, w);
+        await goIdle(ctx, w, s);
+      });
+
+      const runBy = Date.now() + 30_000;
+      await t.mutation(api.lib.ping, pingArgs({ runBy }));
+
+      const worker = await run(t, (ctx) => getWorker(ctx, ""));
+      const state = await run(t, (ctx) => getOrCreateWorkerState(ctx, worker!));
+      expect(worker!.status.kind).toBe("idle");
+      assert(state.runnerId);
+      const runner = await run(t, (ctx) =>
+        ctx.db.system.get("_scheduled_functions", state.runnerId!),
+      );
+      expect(runner?.state.kind).toBe("pending");
+      expect(runner?.scheduledTime).toBe(runBy);
+    });
+
+    test("wakes immediately when runBy is imminent or in the past", async () => {
+      const t = convexTest(schema, modules);
+      await t.mutation(api.lib.ping, pingArgs());
+      await run(t, async (ctx) => {
+        const w = await getWorker(ctx, "");
+        assert(w);
+        await scheduleWaiting(ctx, w, 60_000);
+      });
+
+      await t.mutation(
+        api.lib.ping,
+        pingArgs({ runBy: Date.now() + RUNNING_THRESHOLD_MS / 2 }),
+      );
+
+      const worker = await run(t, (ctx) => getWorker(ctx, ""));
+      expect(worker!.status.kind).toBe("running");
+    });
+
+    test("never overshoots runBy when debounceMs is larger than the deadline", async () => {
+      const t = convexTest(schema, modules);
+      const config = { debounceMs: 20_000 };
+
+      // New worker with runBy 5s out (< 20s debounceMs, > 1s threshold):
+      // schedules at +5s, not +20s.
+      const firstRunBy = Date.now() + 5_000;
+      await t.mutation(api.lib.ping, pingArgs({ config, runBy: firstRunBy }));
+      const worker1 = await run(t, (ctx) => getWorker(ctx, ""));
+      const state1 = await run(t, (ctx) =>
+        getOrCreateWorkerState(ctx, worker1!),
+      );
+      const runner1 = await run(t, (ctx) =>
+        ctx.db.system.get("_scheduled_functions", state1!.runnerId!),
+      );
+      expect(worker1!.status.kind).toBe("idle");
+      expect(runner1?.scheduledTime).toBe(firstRunBy);
+
+      // Imminent runBy 500ms out (< 1s threshold, < 20s debounceMs):
+      // wakes and caps delay at +500ms instead of +20s.
+      const imminentRunBy = Date.now() + 500;
+      await t.mutation(
+        api.lib.ping,
+        pingArgs({ config, runBy: imminentRunBy }),
+      );
+      const worker2 = await run(t, (ctx) => getWorker(ctx, ""));
+      const state2 = await run(t, (ctx) =>
+        getOrCreateWorkerState(ctx, worker2!),
+      );
+      const runner2 = await run(t, (ctx) =>
+        ctx.db.system.get("_scheduled_functions", state2!.runnerId!),
+      );
+      expect(worker2!.status.kind).toBe("running");
+      expect(runner2?.scheduledTime).toBe(imminentRunBy);
+    });
+
+    test("replaces an imminent idle runner if runBy is even earlier", async () => {
+      const t = convexTest(schema, modules);
+      await t.mutation(api.lib.ping, pingArgs());
+      await run(t, async (ctx) => {
+        const w = await getWorker(ctx, "");
+        assert(w);
+        await scheduleWaiting(ctx, w, 500);
+      });
+
+      const earlier = Date.now() + 100;
+      await t.mutation(api.lib.ping, pingArgs({ runBy: earlier }));
+
+      const worker = await run(t, (ctx) => getWorker(ctx, ""));
+      const state = await run(t, (ctx) => getOrCreateWorkerState(ctx, worker!));
+      const runner = await run(t, (ctx) =>
+        ctx.db.system.get("_scheduled_functions", state!.runnerId!),
+      );
+      expect(worker!.status.kind).toBe("running");
+      expect(runner?.scheduledTime).toBeLessThanOrEqual(earlier);
+    });
+
+    test("wakes immediately if a sleeping worker's previous runner died", async () => {
+      const t = convexTest(schema, modules);
+      await t.mutation(api.lib.ping, pingArgs());
+      await run(t, async (ctx) => {
+        const w = await getWorker(ctx, "");
+        assert(w);
+        await scheduleWaiting(ctx, w, 60_000);
+      });
+      const before = await run(t, async (ctx) =>
+        getOrCreateWorkerState(ctx, (await getWorker(ctx, ""))!),
+      );
+      await run(t, (ctx) => ctx.scheduler.cancel(before!.runnerId!));
+
+      await t.mutation(
+        api.lib.ping,
+        pingArgs({ runBy: Date.now() + 60 * 60_000 }),
+      );
+
+      const worker = await run(t, (ctx) => getWorker(ctx, ""));
+      const after = await run(t, (ctx) => getOrCreateWorkerState(ctx, worker!));
+      expect(worker!.status.kind).toBe("running");
+      const runner = await run(t, (ctx) =>
+        ctx.db.system.get("_scheduled_functions", after!.runnerId!),
+      );
+      expect(runner?.scheduledTime).toBe(Date.now());
+    });
+
+    test("rejects non-finite runBy timestamps", async () => {
+      const t = convexTest(schema, modules);
+      await expect(
+        t.mutation(api.lib.ping, pingArgs({ runBy: Number.NaN })),
+      ).rejects.toThrow(/finite timestamp/);
+      await expect(
+        t.mutation(api.lib.ping, pingArgs({ runBy: Number.POSITIVE_INFINITY })),
+      ).rejects.toThrow(/finite timestamp/);
+    });
   });
 });

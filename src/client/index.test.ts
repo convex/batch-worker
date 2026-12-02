@@ -22,6 +22,11 @@ const schema = defineSchema({
   // For the custom-cursor test: the cursor here is a string, not a timestamp.
   letters: defineTable({ letter: v.string() }).index("letter", ["letter"]),
   letterBatches: defineTable({ letters: v.array(v.string()) }),
+  // For the `runBy` test: future-scheduled items with a `dueAt` timestamp.
+  timers: defineTable({ label: v.string(), dueAt: v.number() }).index("dueAt", [
+    "dueAt",
+  ]),
+  fired: defineTable({ label: v.string(), at: v.number() }),
 });
 
 const app = defineTestApp({
@@ -34,6 +39,68 @@ const app = defineTestApp({
 const WORKER = "items";
 const CURSOR_WORKER = "marks";
 const LETTER_WORKER = "letters";
+const TIMER_WORKER = "timers";
+let timerQueryCalls = 0;
+
+const getDueTimers = app.internalQuery({
+  args: vBatchQueryArgs,
+  returns: vBatchResult(v.object({ ids: v.array(v.id("timers")) })),
+  handler: async (ctx) => {
+    timerQueryCalls++;
+    const now = Date.now();
+    const due = await ctx.db
+      .query("timers")
+      .withIndex("dueAt", (q) => q.lte("dueAt", now))
+      .take(10);
+    if (due.length > 0) {
+      return {
+        kind: "work" as const,
+        batch: { ids: due.map((d) => d._id) },
+      };
+    }
+    const next = await ctx.db.query("timers").withIndex("dueAt").first();
+    return {
+      kind: "idle" as const,
+      cooldownMs: 0,
+      ...(next ? { timeoutMs: Math.max(0, next.dueAt - now) } : {}),
+    };
+  },
+});
+
+const fireTimers = app.internalMutation({
+  args: { ids: v.array(v.id("timers")) },
+  handler: async (ctx, { ids }) => {
+    for (const id of ids) {
+      const row = await ctx.db.get("timers", id);
+      if (!row) continue;
+      await ctx.db.insert("fired", { label: row.label, at: Date.now() });
+      await ctx.db.delete("timers", id);
+    }
+  },
+});
+
+const scheduleTimer = app.mutation({
+  args: { label: v.string(), dueAt: v.number() },
+  handler: async (ctx, { label, dueAt }): Promise<void> => {
+    await ctx.db.insert("timers", { label, dueAt });
+    await ping(ctx, app.components.batchWorker, {
+      name: TIMER_WORKER,
+      config: { debounceMs: 0 },
+      workQuery: internal.worker.getDueTimers,
+      workerMutation: internal.worker.fireTimers,
+      runBy: dueAt,
+    });
+  },
+});
+
+const firedTimers = app.query({
+  args: {},
+  handler: async (ctx) =>
+    (await ctx.db.query("fired").take(100)).map(({ label, at }) => ({
+      label,
+      at,
+    })),
+});
 
 const getBatch = app.internalQuery({
   args: vBatchQueryArgs,
@@ -293,6 +360,10 @@ const { api, internal, createTest } = app.defineModules({
     enqueueLetter,
     letterCursor,
     letterBatches,
+    getDueTimers,
+    fireTimers,
+    scheduleTimer,
+    firedTimers,
   },
 });
 
@@ -412,5 +483,71 @@ describe("Cursor", () => {
       ["c"],
     ]);
     expect(await t.query(api.worker.letterCursor, {})).toBe("c");
+  });
+});
+
+describe("ping with runBy", () => {
+  const T0 = Date.UTC(2026, 0, 1, 0, 0, 0);
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+    timerQueryCalls = 0;
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  test("schedules future work without waking the loop early", async () => {
+    const t = createTest();
+    // Schedule 60s, then 120s (no-op), then 20s (pulls wake-up earlier).
+    await t.mutation(api.worker.scheduleTimer, {
+      label: "mid",
+      dueAt: T0 + 60_000,
+    });
+    await t.mutation(api.worker.scheduleTimer, {
+      label: "late",
+      dueAt: T0 + 120_000,
+    });
+    await t.mutation(api.worker.scheduleTimer, {
+      label: "early",
+      dueAt: T0 + 20_000,
+    });
+
+    // Not a single loop run happens before the earliest deadline at T0 + 20s.
+    vi.advanceTimersByTime(19_999);
+    await t.finishInProgressScheduledFunctions();
+    expect(timerQueryCalls).toBe(0);
+    expect(await t.query(api.worker.firedTimers, {})).toEqual([]);
+
+    // At T0 + 20s, "early" fires and the loop sleeps until T0 + 60s.
+    vi.advanceTimersByTime(1);
+    await t.finishInProgressScheduledFunctions();
+    vi.advanceTimersByTime(0);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.firedTimers, {})).toEqual([
+      { label: "early", at: T0 + 20_000 },
+    ]);
+
+    // At T0 + 60s, "mid" fires.
+    vi.advanceTimersByTime(40_000);
+    await t.finishInProgressScheduledFunctions();
+    vi.advanceTimersByTime(0);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.firedTimers, {})).toEqual([
+      { label: "early", at: T0 + 20_000 },
+      { label: "mid", at: T0 + 60_000 },
+    ]);
+
+    // At T0 + 120s, "late" fires.
+    vi.advanceTimersByTime(60_000);
+    await t.finishInProgressScheduledFunctions();
+    vi.advanceTimersByTime(0);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.firedTimers, {})).toEqual([
+      { label: "early", at: T0 + 20_000 },
+      { label: "mid", at: T0 + 60_000 },
+      { label: "late", at: T0 + 120_000 },
+    ]);
   });
 });

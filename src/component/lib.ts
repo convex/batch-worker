@@ -23,6 +23,7 @@ export const ping = mutation({
     workQuery: v.string(),
     workerMutation: v.string(),
     config: v.optional(vConfig.partial()),
+    runBy: v.optional(v.number()),
   },
   returns: v.null(),
   handler: async (ctx, args) => pingHelper(ctx, args),
