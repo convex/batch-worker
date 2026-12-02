@@ -34,6 +34,50 @@ const app = defineTestApp({
 const WORKER = "items";
 const CURSOR_WORKER = "marks";
 const LETTER_WORKER = "letters";
+const SCRIPTED_WORKER = "scripted";
+
+// Scripted responses for testing stale-snapshot vs confirming-read divergence.
+type ScriptedResponse =
+  | { kind: "work"; batch: { ids: [] } }
+  | {
+      kind: "idle";
+      cooldownMs?: number;
+      pollIntervalMs?: number;
+      timeoutMs?: number;
+    };
+let scriptedResponses: ScriptedResponse[] = [];
+let scriptedCallTimes: number[] = [];
+
+const getScriptedBatch = app.internalQuery({
+  args: vBatchQueryArgs,
+  returns: vBatchResult(v.object({ ids: v.array(v.id("items")) })),
+  handler: async () => {
+    scriptedCallTimes.push(Date.now());
+    return (
+      scriptedResponses.shift() ?? { kind: "idle" as const, cooldownMs: 0 }
+    );
+  },
+});
+
+const pingScripted = app.mutation({
+  args: {},
+  handler: async (ctx): Promise<void> => {
+    await ping(ctx, app.components.batchWorker, {
+      name: SCRIPTED_WORKER,
+      config: { debounceMs: 0 },
+      workQuery: internal.worker.getScriptedBatch,
+      workerMutation: internal.worker.processBatch,
+    });
+  },
+});
+
+const scriptedStatus = app.query({
+  args: {},
+  handler: async (ctx) =>
+    ctx.runQuery(app.components.batchWorker.lib.status, {
+      name: SCRIPTED_WORKER,
+    }),
+});
 
 const STEER_WORKER = "steered";
 
@@ -360,6 +404,9 @@ const { api, internal, createTest } = app.defineModules({
     enqueueLetter,
     letterCursor,
     letterBatches,
+    getScriptedBatch,
+    pingScripted,
+    scriptedStatus,
     getSteeredBatch,
     processSteeredBatch,
     enqueueSteered,
@@ -571,5 +618,130 @@ describe("Delays and config from the app", () => {
     steer = {};
     await settle(t);
     expect((await t.query(api.worker.steeredStatus, {}))?.kind).toBe("idle");
+  });
+});
+
+describe("Confirming read timeoutMs", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.UTC(2026, 0, 1));
+    scriptedResponses = [];
+    scriptedCallTimes = [];
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function runInitialLoop(t: ReturnType<typeof createTest>) {
+    await t.mutation(api.worker.pingScripted, {});
+    vi.advanceTimersByTime(0);
+    await t.finishInProgressScheduledFunctions();
+    // convex-test can pin transaction time just ahead of the fake clock.
+    // Measure the timeout from the loop's read, when it schedules the wake-up.
+    const startedAt = scriptedCallTimes[0];
+    expect(scriptedCallTimes).toEqual([startedAt, startedAt]);
+    vi.advanceTimersByTime(startedAt - Date.now());
+    return startedAt;
+  }
+
+  test("uses confirming read's timeoutMs when snapshot returned no timeout", async () => {
+    const t = createTest();
+    scriptedResponses = [
+      // Stale snapshot missed a newly inserted future item.
+      { kind: "idle", cooldownMs: 0 },
+      // Confirming read sees it due in 10s.
+      { kind: "idle", cooldownMs: 0, timeoutMs: 10_000 },
+      // Wake-up run: nothing left.
+      { kind: "idle", cooldownMs: 0 },
+      { kind: "idle", cooldownMs: 0 },
+    ];
+
+    const startedAt = await runInitialLoop(t);
+
+    // Still asleep just before 10s.
+    vi.advanceTimersByTime(9_999);
+    await t.finishInProgressScheduledFunctions();
+    expect(scriptedCallTimes).toEqual([startedAt, startedAt]);
+
+    // Wakes up at startedAt + 10s.
+    vi.advanceTimersByTime(1);
+    await t.finishInProgressScheduledFunctions();
+    expect(scriptedCallTimes).toEqual([
+      startedAt,
+      startedAt,
+      startedAt + 10_000,
+      startedAt + 10_000,
+    ]);
+  });
+
+  test("uses confirming read's shorter timeoutMs over a stale snapshot's", async () => {
+    const t = createTest();
+    scriptedResponses = [
+      // Stale snapshot only saw a later item 60s out.
+      { kind: "idle", cooldownMs: 0, timeoutMs: 60_000 },
+      // Confirming read sees a newer item 5s out.
+      { kind: "idle", cooldownMs: 0, timeoutMs: 5_000 },
+      // Wake-up run: nothing left.
+      { kind: "idle", cooldownMs: 0 },
+      { kind: "idle", cooldownMs: 0 },
+    ];
+
+    const startedAt = await runInitialLoop(t);
+
+    vi.advanceTimersByTime(5_000);
+    await t.finishInProgressScheduledFunctions();
+    expect(scriptedCallTimes).toEqual([
+      startedAt,
+      startedAt,
+      startedAt + 5_000,
+      startedAt + 5_000,
+    ]);
+  });
+
+  test("goes fully idle when confirming read clears a stale snapshot's timeoutMs", async () => {
+    const t = createTest();
+    scriptedResponses = [
+      // Stale snapshot saw an item due in 10s that was subsequently canceled.
+      { kind: "idle", cooldownMs: 0, timeoutMs: 10_000 },
+      // Confirming read sees nothing left.
+      { kind: "idle", cooldownMs: 0 },
+    ];
+
+    const startedAt = await runInitialLoop(t);
+
+    // Well past the stale 10s timeout: nothing wakes up.
+    vi.advanceTimersByTime(60_000);
+    await t.finishInProgressScheduledFunctions();
+    expect(scriptedCallTimes).toEqual([startedAt, startedAt]);
+  });
+
+  test("does not inherit a stale snapshot's pollIntervalMs when confirming read omits it", async () => {
+    const t = createTest();
+    scriptedResponses = [
+      // Stale snapshot had a large pollIntervalMs (60s).
+      { kind: "idle", cooldownMs: 0, pollIntervalMs: 60_000 },
+      // Confirming read omits pollIntervalMs (default 200ms) and asks to sleep 30s.
+      { kind: "idle", cooldownMs: 0, timeoutMs: 30_000 },
+      // Wake-up run.
+      { kind: "idle", cooldownMs: 0 },
+      { kind: "idle", cooldownMs: 0 },
+    ];
+
+    const startedAt = await runInitialLoop(t);
+
+    // Because 30s > default pollIntervalMs (200ms), the worker must enter an
+    // interruptible sleep (status "idle"), not stay "running" for 30s.
+    const workerStatus = await t.query(api.worker.scriptedStatus, {});
+    expect(workerStatus?.kind).toBe("idle");
+
+    // Fully idle has the same status, but would miss the wake-up.
+    vi.advanceTimersByTime(30_000);
+    await t.finishInProgressScheduledFunctions();
+    expect(scriptedCallTimes).toEqual([
+      startedAt,
+      startedAt,
+      startedAt + 30_000,
+      startedAt + 30_000,
+    ]);
   });
 });
