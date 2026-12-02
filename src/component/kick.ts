@@ -174,6 +174,7 @@ async function wake(ctx: MutationCtx, worker: Doc<"workers">): Promise<void> {
     await ctx.db.patch("workerState", state._id, {
       lastWorkTs: Math.max(state.lastWorkTs, loop.scheduledTime),
     });
+    await ensureMonitored(ctx, worker, loop.scheduledTime);
     return;
   }
   ctx.log.debug(`[wake] "${worker.name}" interrupting wait`);
@@ -267,9 +268,10 @@ async function scheduleLoopRun(
 
 /**
  * Keep the monitor scheduled ~`monitorLagMs` after the loop's next run. Only
- * reschedules when the monitor is missing or about to fire, so a healthy
- * fast-looping worker pushes it back roughly once a minute rather than every
- * iteration.
+ * reschedules when the monitor is missing, about to fire, ahead of the loop's
+ * next run (e.g. entering a long sleep), or far past `desiredAt` (e.g. a ping
+ * waking a long sleep early), so a healthy fast-looping worker pushes it back
+ * roughly once a minute rather than every iteration.
  */
 export async function ensureMonitored(
   ctx: MutationCtx,
@@ -285,16 +287,18 @@ export async function ensureMonitored(
   );
 
   const now = Date.now();
-  // If the monitor lag is short, just use half of it.
-  const gracePeriod = Math.min(lag / 2, MONITOR_REFRESH_WITHIN_MS);
-  const close =
-    state.monitorRunAtMs == null || state.monitorRunAtMs <= now + gracePeriod;
-  if (state.monitorId && !close) return;
-
-  if (state.monitorId) await cancelIfPending(ctx, state.monitorId);
   // Clamp to the future in case loopRunAtMs is stale (e.g. a stuck runner's
   // scheduledTime).
   const desiredAt = Math.max(loopRunAtMs, now) + lag;
+  // If the monitor lag is short, just use half of it.
+  const gracePeriod = Math.min(lag / 2, MONITOR_REFRESH_WITHIN_MS);
+  const needsRefresh =
+    state.monitorRunAtMs == null ||
+    state.monitorRunAtMs <= Math.max(now, loopRunAtMs) + gracePeriod ||
+    state.monitorRunAtMs > desiredAt + gracePeriod;
+  if (state.monitorId && !needsRefresh) return;
+
+  if (state.monitorId) await cancelIfPending(ctx, state.monitorId);
   const monitorId = await ctx.scheduler.runAt(
     desiredAt,
     internal.monitor.monitor,
