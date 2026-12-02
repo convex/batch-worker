@@ -34,6 +34,50 @@ const app = defineTestApp({
 const WORKER = "items";
 const CURSOR_WORKER = "marks";
 const LETTER_WORKER = "letters";
+const SLEEP_WORKER = "sleeper";
+
+let sleepConfig: { throws: boolean; timeoutMs?: number | undefined } = {
+  throws: false,
+};
+
+const getSleepBatch = app.internalQuery({
+  args: vBatchQueryArgs,
+  returns: vBatchResult(v.object({ ids: v.array(v.id("items")) })),
+  handler: async (ctx) => {
+    if (sleepConfig.throws) {
+      throw new Error("work query transient failure");
+    }
+    const items = await ctx.db.query("items").take(5);
+    if (items.length > 0) {
+      return {
+        kind: "work" as const,
+        batch: { ids: items.map((i) => i._id) },
+      };
+    }
+    return {
+      kind: "idle" as const,
+      cooldownMs: 0,
+      ...(sleepConfig.timeoutMs !== undefined
+        ? { timeoutMs: sleepConfig.timeoutMs }
+        : {}),
+    };
+  },
+});
+
+const enqueueSleepItem = app.mutation({
+  args: { value: v.number(), shouldPing: v.optional(v.boolean()) },
+  handler: async (ctx, { value, shouldPing }): Promise<void> => {
+    await ctx.db.insert("items", { value });
+    if (shouldPing ?? true) {
+      await ping(ctx, app.components.batchWorker, {
+        name: SLEEP_WORKER,
+        config: { debounceMs: 0 },
+        workQuery: internal.worker.getSleepBatch,
+        workerMutation: internal.worker.processBatch,
+      });
+    }
+  },
+});
 
 const getBatch = app.internalQuery({
   args: vBatchQueryArgs,
@@ -293,6 +337,8 @@ const { api, internal, createTest } = app.defineModules({
     enqueueLetter,
     letterCursor,
     letterBatches,
+    getSleepBatch,
+    enqueueSleepItem,
   },
 });
 
@@ -412,5 +458,90 @@ describe("Cursor", () => {
       ["c"],
     ]);
     expect(await t.query(api.worker.letterCursor, {})).toBe("c");
+  });
+});
+
+describe("Monitor recovery for sleeping workers", () => {
+  const T0 = Date.UTC(2026, 0, 1, 0, 0, 0);
+  const HOUR = 60 * 60 * 1000;
+  const MIN = 60 * 1000;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+    sleepConfig = { throws: false, timeoutMs: undefined };
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  test("monitor restarts a worker whose wake-up run throws after a long sleep", async () => {
+    const t = createTest();
+    sleepConfig = { throws: false, timeoutMs: HOUR };
+
+    // Process an initial item, then cool down and go to sleep for 1 hour.
+    await t.mutation(api.worker.enqueueSleepItem, { value: 1 });
+    vi.advanceTimersByTime(0);
+    await t.finishInProgressScheduledFunctions();
+    // Second run sees no work, cooldownMs 0 -> sleeps for 1 hour.
+    vi.advanceTimersByTime(0);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
+
+    // At 1 hour, make the wake-up run throw, and insert an item without a ping
+    // (simulating a timed item becoming due at 1 hour).
+    sleepConfig = { throws: true, timeoutMs: HOUR };
+    await t.mutation(api.worker.enqueueSleepItem, {
+      value: 2,
+      shouldPing: false,
+    });
+
+    // Advance to the wake-up run at 1h: it throws.
+    vi.advanceTimersByTime(HOUR);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(1);
+
+    // Clear the transient error. Without any ping, the monitor at 1h + 60s
+    // restarts the loop and drains the item.
+    sleepConfig = { throws: false, timeoutMs: undefined };
+    vi.advanceTimersByTime(MIN);
+    await t.finishInProgressScheduledFunctions();
+    // Drain the restarted run.
+    vi.advanceTimersByTime(0);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
+  });
+
+  test("monitor catches a crash promptly after a ping interrupts a long sleep", async () => {
+    const t = createTest();
+    sleepConfig = { throws: false, timeoutMs: HOUR };
+
+    await t.mutation(api.worker.enqueueSleepItem, { value: 1 });
+    vi.advanceTimersByTime(0);
+    await t.finishInProgressScheduledFunctions();
+    vi.advanceTimersByTime(0);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
+
+    // 2 minutes into the 1-hour sleep (past the original 60s monitor), a ping
+    // wakes the worker, and that run throws.
+    vi.advanceTimersByTime(2 * MIN);
+    await t.finishInProgressScheduledFunctions();
+    sleepConfig = { throws: true, timeoutMs: undefined };
+    await t.mutation(api.worker.enqueueSleepItem, { value: 2 });
+    vi.advanceTimersByTime(0);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(1);
+
+    // Clear the error: the monitor was pulled back from 1h+60s to 2m+60s, so
+    // it recovers in 60s rather than waiting an hour.
+    sleepConfig = { throws: false, timeoutMs: undefined };
+    vi.advanceTimersByTime(MIN);
+    await t.finishInProgressScheduledFunctions();
+    vi.advanceTimersByTime(0);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
   });
 });
