@@ -9,6 +9,7 @@ import {
   scheduleWaiting,
 } from "./kick.js";
 import {
+  nonNegative,
   RUNNING_THRESHOLD_MS,
   type BatchQueryArgs,
   type BatchResult,
@@ -78,7 +79,7 @@ export const loop = internalMutation({
         WorkerResult<Value>
       >;
       const ret = await ctx.runMutation(mutationRef, result.batch);
-      const debounceMs = ret?.debounceMs ?? 0;
+      const debounceMs = nonNegative(ret?.debounceMs) ?? 0;
       // The mutation shares this transaction, so the cursor commits with the
       // batch. A cursor from the mutation wins over the query's: it knows how
       // far the work actually got.
@@ -91,7 +92,8 @@ export const loop = internalMutation({
     }
 
     // —— No work - before going idle or setting a timeout, cool down. ——
-    const pollIntervalMs = result.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    const pollIntervalMs =
+      nonNegative(result.pollIntervalMs) ?? DEFAULT_POLL_INTERVAL_MS;
     if (now < state.lastWorkTs + (result.cooldownMs ?? DEFAULT_COOLDOWN_MS)) {
       await continueRunning(ctx, worker, pollIntervalMs);
       return;
@@ -107,7 +109,7 @@ export const loop = internalMutation({
 
     // ── The query told us when to try again. ──
     const idleTimeoutMs =
-      result?.kind === "idle" ? result.timeoutMs : undefined;
+      result?.kind === "idle" ? nonNegative(result.timeoutMs) : undefined;
     if (idleTimeoutMs != null) {
       if (
         idleTimeoutMs <= RUNNING_THRESHOLD_MS ||

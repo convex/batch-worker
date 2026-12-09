@@ -35,6 +35,65 @@ const WORKER = "items";
 const CURSOR_WORKER = "marks";
 const LETTER_WORKER = "letters";
 
+const STEER_WORKER = "steered";
+
+// What the steered worker's query and mutation hand back to the loop.
+let steer: { timeoutMs?: number; debounceMs?: number } = {};
+
+const getSteeredBatch = app.internalQuery({
+  args: vBatchQueryArgs,
+  returns: vBatchResult(v.object({ ids: v.array(v.id("items")) })),
+  handler: async (ctx) => {
+    const items = await ctx.db.query("items").take(5);
+    if (items.length === 0) {
+      return {
+        kind: "idle" as const,
+        cooldownMs: 0,
+        ...(steer.timeoutMs !== undefined
+          ? { timeoutMs: steer.timeoutMs }
+          : {}),
+      };
+    }
+    return {
+      kind: "work" as const,
+      batch: { ids: items.map((i) => i._id) },
+    };
+  },
+});
+
+const processSteeredBatch = app.internalMutation({
+  args: { ids: v.array(v.id("items")) },
+  handler: async (ctx, { ids }) => {
+    for (const id of ids) {
+      await ctx.db.delete("items", id);
+    }
+    return steer.debounceMs !== undefined
+      ? { debounceMs: steer.debounceMs }
+      : null;
+  },
+});
+
+const enqueueSteered = app.mutation({
+  args: { value: v.number(), debounceMs: v.optional(v.number()) },
+  handler: async (ctx, { value, debounceMs }): Promise<void> => {
+    await ctx.db.insert("items", { value });
+    await ping(ctx, app.components.batchWorker, {
+      name: STEER_WORKER,
+      ...(debounceMs !== undefined ? { config: { debounceMs } } : {}),
+      workQuery: internal.worker.getSteeredBatch,
+      workerMutation: internal.worker.processSteeredBatch,
+    });
+  },
+});
+
+const steeredStatus = app.query({
+  args: {},
+  handler: async (ctx) =>
+    ctx.runQuery(app.components.batchWorker.lib.status, {
+      name: STEER_WORKER,
+    }),
+});
+
 const getBatch = app.internalQuery({
   args: vBatchQueryArgs,
   returns: vBatchResult(v.object({ ids: v.array(v.id("items")) })),
@@ -293,6 +352,10 @@ const { api, internal, createTest } = app.defineModules({
     enqueueLetter,
     letterCursor,
     letterBatches,
+    getSteeredBatch,
+    processSteeredBatch,
+    enqueueSteered,
+    steeredStatus,
   },
 });
 
@@ -412,5 +475,76 @@ describe("Cursor", () => {
       ["c"],
     ]);
     expect(await t.query(api.worker.letterCursor, {})).toBe("c");
+  });
+});
+
+describe("Delays and config from the app", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    steer = {};
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  // Run whatever is due now, and whatever that schedules for now.
+  async function settle(t: ReturnType<typeof createTest>) {
+    for (let i = 0; i < 5; i++) {
+      vi.advanceTimersByTime(0);
+      await t.finishInProgressScheduledFunctions();
+    }
+  }
+
+  test("a ping without config keeps the stored debounce", async () => {
+    const t = createTest();
+    await t.mutation(api.worker.enqueueSteered, { value: 1, debounceMs: 5000 });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect((await t.query(api.worker.steeredStatus, {}))?.kind).toBe("idle");
+
+    // This ping passes no config, so the 5s debounce still applies.
+    await t.mutation(api.worker.enqueueSteered, { value: 2 });
+    vi.advanceTimersByTime(1000);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(1);
+
+    vi.advanceTimersByTime(4000);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
+  });
+
+  test("a negative debounceMs in the ping config counts as 0", async () => {
+    const t = createTest();
+    await t.mutation(api.worker.enqueueSteered, { value: 1, debounceMs: -5 });
+    await settle(t);
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
+  });
+
+  test("a negative debounceMs from the worker mutation still commits the batch", async () => {
+    const t = createTest();
+    steer = { debounceMs: -5 };
+    await t.mutation(api.worker.enqueueSteered, { value: 1 });
+    await settle(t);
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
+  });
+
+  test("a negative idle timeoutMs runs again straight away", async () => {
+    const t = createTest();
+    await t.mutation(api.worker.enqueueSteered, { value: 1 });
+    vi.advanceTimersByTime(0);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
+
+    // One idle reply says the next run was due 50ms ago.
+    steer = { timeoutMs: -50 };
+    vi.advanceTimersByTime(0);
+    await t.finishInProgressScheduledFunctions();
+
+    // The loop is still alive: with no timeout it goes idle on its next run,
+    // without waiting a minute for the monitor to restart it.
+    steer = {};
+    await settle(t);
+    expect((await t.query(api.worker.steeredStatus, {}))?.kind).toBe("idle");
   });
 });
