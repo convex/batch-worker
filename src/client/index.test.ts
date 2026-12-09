@@ -544,4 +544,34 @@ describe("Monitor recovery for sleeping workers", () => {
     await t.finishInProgressScheduledFunctions();
     expect(await t.query(api.worker.remaining, {})).toBe(0);
   });
+
+  test("a ping just before the wake-up keeps the worker monitored", async () => {
+    const t = createTest();
+    sleepConfig = { throws: false, timeoutMs: HOUR };
+    await t.mutation(api.worker.enqueueSleepItem, { value: 1 });
+    vi.advanceTimersByTime(0);
+    await t.finishInProgressScheduledFunctions();
+    vi.advanceTimersByTime(0);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
+
+    // 500ms before the 1h wake-up a ping arrives. The pending run is close
+    // enough to keep, and the worker is marked running, so later pings no-op.
+    vi.advanceTimersByTime(HOUR - 500);
+    await t.finishInProgressScheduledFunctions();
+    sleepConfig = { throws: true, timeoutMs: undefined };
+    await t.mutation(api.worker.enqueueSleepItem, { value: 2 });
+    vi.advanceTimersByTime(500);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(1);
+
+    // Clear the error. Without a monitor nothing would ever restart the loop:
+    // the worker reads as running, so no ping can wake it.
+    sleepConfig = { throws: false, timeoutMs: undefined };
+    vi.advanceTimersByTime(MIN);
+    await t.finishInProgressScheduledFunctions();
+    vi.advanceTimersByTime(0);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
+  });
 });
