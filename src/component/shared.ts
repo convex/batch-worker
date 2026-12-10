@@ -27,6 +27,16 @@ export const MONITOR_REFRESH_WITHIN_MS = 10 * SECOND;
 export const STUCK_RUNNER_GRACE_MS = 60 * SECOND;
 
 /**
+ * Reads a delay the app gave the loop (a debounce, poll interval or timeout).
+ * The validators accept any number, but the scheduler throws on a negative
+ * one, which would fail the loop on every attempt. So a negative delay counts
+ * as 0.
+ */
+export function nonNegative(ms: number | undefined): number | undefined {
+  return ms === undefined ? undefined : Math.max(0, ms);
+}
+
+/**
  * Configuration for a worker's main loop.
  */
 export const vConfig = v.object({
