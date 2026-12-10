@@ -38,7 +38,12 @@ const LETTER_WORKER = "letters";
 const STEER_WORKER = "steered";
 
 // What the steered worker's query and mutation hand back to the loop.
-let steer: { timeoutMs?: number; debounceMs?: number } = {};
+let steer: {
+  timeoutMs?: number;
+  debounceMs?: number;
+  cooldownMs?: number;
+  pollIntervalMs?: number;
+} = {};
 
 const getSteeredBatch = app.internalQuery({
   args: vBatchQueryArgs,
@@ -48,7 +53,10 @@ const getSteeredBatch = app.internalQuery({
     if (items.length === 0) {
       return {
         kind: "idle" as const,
-        cooldownMs: 0,
+        cooldownMs: steer.cooldownMs ?? 0,
+        ...(steer.pollIntervalMs !== undefined
+          ? { pollIntervalMs: steer.pollIntervalMs }
+          : {}),
         ...(steer.timeoutMs !== undefined
           ? { timeoutMs: steer.timeoutMs }
           : {}),
@@ -527,6 +535,21 @@ describe("Delays and config from the app", () => {
     await t.mutation(api.worker.enqueueSteered, { value: 1 });
     await settle(t);
     expect(await t.query(api.worker.remaining, {})).toBe(0);
+  });
+
+  test("a negative pollIntervalMs keeps polling through the cooldown", async () => {
+    const t = createTest();
+    steer = { cooldownMs: 1000, pollIntervalMs: -5 };
+    await t.mutation(api.worker.enqueueSteered, { value: 1 });
+    // The batch runs, then the loop polls inside the cooldown.
+    await settle(t);
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
+
+    // The loop is still alive: with no cooldown it goes idle on its next run,
+    // without waiting a minute for the monitor to restart it.
+    steer = {};
+    await settle(t);
+    expect((await t.query(api.worker.steeredStatus, {}))?.kind).toBe("idle");
   });
 
   test("a negative idle timeoutMs runs again straight away", async () => {
