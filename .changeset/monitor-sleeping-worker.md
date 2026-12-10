@@ -9,5 +9,3 @@ Keep the monitor watching a worker that sleeps on an idle `timeoutMs` (#41).
 - A `ping` that lands just before the wake-up no longer leaves the worker marked
   `running` with no monitor, where a throwing run could only be recovered with
   `kick`.
-- When a `ping` wakes a sleeping worker early, the monitor is brought forward to
-  match.

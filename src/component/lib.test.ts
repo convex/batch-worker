@@ -352,31 +352,6 @@ describe("worker component", () => {
   });
 
   describe("monitoring a sleeping (waiting) worker", () => {
-    test("scheduleWaiting moves the monitor behind a long sleep", async () => {
-      const t = convexTest(schema, modules);
-      await t.mutation(api.lib.ping, pingArgs());
-      const sleepMs = 60 * 60 * 1000;
-      const before = await run(t, async (ctx) =>
-        getOrCreateWorkerState(ctx, (await getWorker(ctx, ""))!),
-      );
-
-      await run(t, async (ctx) => {
-        const w = await getWorker(ctx, "");
-        assert(w);
-        await scheduleWaiting(ctx, w, sleepMs);
-      });
-
-      const after = await run(t, async (ctx) =>
-        getOrCreateWorkerState(ctx, (await getWorker(ctx, ""))!),
-      );
-      expect(after!.monitorId).not.toBe(before!.monitorId);
-      expect(after!.monitorRunAtMs).toBe(Date.now() + sleepMs + MONITOR_LAG_MS);
-      const oldMonitor = await run(t, (ctx) =>
-        ctx.db.system.get("_scheduled_functions", before!.monitorId!),
-      );
-      expect(oldMonitor?.state.kind).toBe("canceled");
-    });
-
     test("ping interrupting a long sleep pulls the monitor back in", async () => {
       const t = convexTest(schema, modules);
       await t.mutation(api.lib.ping, pingArgs());
@@ -386,11 +361,15 @@ describe("worker component", () => {
         assert(w);
         await scheduleWaiting(ctx, w, sleepMs);
       });
+      // The monitor fires a minute into the sleep and re-arms behind the
+      // wake-up.
+      vi.advanceTimersByTime(MONITOR_LAG_MS);
+      await t.mutation(internal.monitor.monitor, { name: "" });
       const sleeping = await run(t, async (ctx) =>
         getOrCreateWorkerState(ctx, (await getWorker(ctx, ""))!),
       );
       expect(sleeping!.monitorRunAtMs).toBe(
-        Date.now() + sleepMs + MONITOR_LAG_MS,
+        Date.now() - MONITOR_LAG_MS + sleepMs + MONITOR_LAG_MS,
       );
 
       vi.advanceTimersByTime(5_000);
@@ -401,6 +380,10 @@ describe("worker component", () => {
       );
       expect(awake!.monitorId).not.toBe(sleeping!.monitorId);
       expect(awake!.monitorRunAtMs).toBe(Date.now() + MONITOR_LAG_MS);
+      const oldMonitor = await run(t, (ctx) =>
+        ctx.db.system.get("_scheduled_functions", sleeping!.monitorId!),
+      );
+      expect(oldMonitor?.state.kind).toBe("canceled");
     });
 
     test("monitor firing early on a waiting worker re-arms behind the wake-up", async () => {
@@ -411,12 +394,9 @@ describe("worker component", () => {
         const w = await getWorker(ctx, "");
         assert(w);
         await scheduleWaiting(ctx, w, sleepMs);
-        // Simulate an older monitor firing early at t + 60s.
-        const s = await getOrCreateWorkerState(ctx, w);
-        await ctx.db.patch("workerState", s._id, {
-          monitorRunAtMs: Date.now() + MONITOR_LAG_MS,
-        });
       });
+      // The monitor from before the sleep is still a minute out, so it fires
+      // early in the sleep.
       vi.advanceTimersByTime(MONITOR_LAG_MS);
 
       await t.mutation(internal.monitor.monitor, { name: "" });
@@ -425,7 +405,9 @@ describe("worker component", () => {
       const state = await run(t, (ctx) => getOrCreateWorkerState(ctx, worker!));
       expect(worker!.status.kind).toBe("idle");
       expect(state!.monitorId).toBeDefined();
-      expect(state!.monitorRunAtMs).toBeGreaterThan(Date.now() + 50 * 60 * 1000);
+      expect(state!.monitorRunAtMs).toBeGreaterThan(
+        Date.now() + 50 * 60 * 1000,
+      );
     });
 
     test("monitor restarts a waiting worker whose wake-up run died", async () => {
