@@ -174,10 +174,14 @@ async function wake(ctx: MutationCtx, worker: Doc<"workers">): Promise<void> {
     await ctx.db.patch("workerState", state._id, {
       lastWorkTs: Math.max(state.lastWorkTs, loop.scheduledTime),
     });
+    await ensureMonitored(ctx, worker, loop.scheduledTime);
     return;
   }
   ctx.log.debug(`[wake] "${worker.name}" interrupting wait`);
   if (loop) await cancelIfPending(ctx, loop._id);
+  // A monitor waiting behind the canceled wake-up would be far too late for
+  // this run, so clear it and let scheduleLoopRun arm a fresh one.
+  await cancelMonitor(ctx, state);
   await scheduleLoopRun(ctx, worker, { delayMs, lastWorkTs: now + delayMs });
 }
 
