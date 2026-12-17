@@ -59,6 +59,8 @@ const { vQueryArgs, vQueryReturns, vMutationArgs } =
         }),
       ),
     },
+    // We page through scoreEvents by commit timestamp.
+    cursor: v.commitTs(),
   });
 
 export const getBatch = internalQuery({
@@ -79,7 +81,7 @@ export const getBatch = internalQuery({
     // a commit timestamp — everything one transaction inserted shares one, and
     // whatever we left behind would be skipped. Read the rest of that tie in
     // (skipping the rows we already have) so the batch ends on a boundary.
-    const lastCommitTs = events.at(-1)!.insertedAt as bigint;
+    const lastCommitTs = events.at(-1)!.insertedAt;
     const taken = new Set(events.map((e) => e._id));
     const remainingEvents = await ctx.db
       .query("scoreEvents")

@@ -1,7 +1,16 @@
 /// <reference types="vite/client" />
 
 import { v } from "convex/values";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  expectTypeOf,
+  test,
+  vi,
+} from "vitest";
+import type { Infer } from "convex/values";
 import { defineSchema, defineTable } from "convex/server";
 import { defineTestApp } from "convex-test";
 import componentTest from "../test.js";
@@ -398,6 +407,45 @@ describe("Worker client", () => {
     expect((await t.query(api.worker.status, {}))?.kind).toBe("running");
     await t.finishAllScheduledFunctions(vi.runAllTimers);
     expect(await t.query(api.worker.remaining, {})).toBe(0);
+  });
+});
+
+describe("defineBatchWorkerValidators", () => {
+  test("without a cursor validator, there's no cursor to read or return", () => {
+    const validators = defineBatchWorkerValidators({
+      batch: { ids: v.array(v.id("items")) },
+    });
+    expectTypeOf<Infer<typeof validators.vQueryArgs>>().toEqualTypeOf<{
+      name: string;
+    }>();
+    expectTypeOf<
+      Extract<Infer<typeof validators.vQueryReturns>, { batch: unknown }>
+    >().not.toHaveProperty("cursor");
+    expectTypeOf<
+      NonNullable<Infer<typeof validators.vMutationReturns>>
+    >().not.toHaveProperty("cursor");
+    expect(Object.keys(validators.vQueryArgs.fields)).toEqual(["name"]);
+  });
+
+  test("a cursor validator types the cursor everywhere", () => {
+    const validators = defineBatchWorkerValidators({
+      batch: { ids: v.array(v.id("items")) },
+      cursor: v.commitTs(),
+    });
+    expectTypeOf<Infer<typeof validators.vQueryArgs>>().toEqualTypeOf<{
+      name: string;
+      cursor?: Infer<ReturnType<typeof v.commitTs>>;
+    }>();
+    expectTypeOf<
+      Extract<Infer<typeof validators.vQueryReturns>, { batch: unknown }>
+    >().toHaveProperty("cursor");
+    expectTypeOf<
+      NonNullable<Infer<typeof validators.vMutationReturns>>
+    >().toHaveProperty("cursor");
+    expect(Object.keys(validators.vQueryArgs.fields)).toEqual([
+      "name",
+      "cursor",
+    ]);
   });
 });
 
