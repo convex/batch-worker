@@ -237,7 +237,20 @@ or patches them out of the range the query scans (e.g. from `"pending"` to
 `"started"`), the next query simply reads from the front again.
 
 A cursor is for when the work query pages through data that stays in place — for
-instance an append-only log of events you fold into an aggregate and keep.
+instance an append-only log of events you fold into an aggregate and keep. Opt
+in by passing a `cursor` validator to `defineBatchWorkerValidators`:
+
+```ts
+const { vQueryArgs, vQueryReturns, vMutationArgs, vMutationReturns } =
+  defineBatchWorkerValidators({
+    batch: { ids: v.array(v.id("myWork")) },
+    cursor: v.commitTs(),
+  });
+```
+
+Without one, the work query's args are just `{ name }` and neither function can
+return a cursor.
+
 Return a `cursor` alongside the batch and the component hands it back as
 `args.cursor` on the next call, so the scan resumes where the last one stopped.
 It's committed in the same transaction as the batch, so if your worker mutation
@@ -248,11 +261,12 @@ progress will be made ahead of time
 
 #### Commit timestamp cursors
 
-The default cursor type is a
+A good cursor is a
 [commit timestamp](https://docs.convex.dev/database/advanced/commit-timestamp)
-(Convex ≥ 1.43), which avoids having to handle out-of-order commits. Add a
-`v.commitTs()` field to the table the worker scans, index it, and write
-`ctx.db.vars.commitTs` to it on every insert or patch:
+(Convex ≥ 1.43), which avoids having to handle out-of-order commits. Pass
+`cursor: v.commitTs()` as above, add a `v.commitTs()` field to the table the
+worker scans, index it, and write `ctx.db.vars.commitTs` to it on every insert
+or patch:
 
 ```ts
 // convex/schema.ts
@@ -285,18 +299,9 @@ benefits. See [the aggregate example](./example/convex/aggregates.ts).
 #### Other cursor types
 
 The cursor can be any Convex value, for instance a `streams` cursor from
-`convex-helpers`, to capture a specific index position
-`[commitTs, _creationTime, _id]` so you know exactly where you left off.
-
-You can customize the `cursor` type with `defineBatchWorkerValidators`:
-
-```ts
-const { vQueryArgs, vQueryReturns, vMutationArgs, vMutationReturns } =
-  defineBatchWorkerValidators({
-    batch: { ids: v.array(v.id("myWork")) },
-    cursor: v.string(),
-  });
-```
+`convex-helpers` (pass `cursor: v.string()`), to capture a specific index
+position `[commitTs, _creationTime, _id]` so you know exactly where you left
+off.
 
 #### Adjusting the cursor from the worker mutation
 

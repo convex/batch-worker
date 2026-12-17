@@ -11,7 +11,6 @@ import {
   type BatchQueryArgs,
   type BatchResult,
   type Config,
-  type DefaultCursor,
   type WorkerResult,
 } from "../component/shared.js";
 
@@ -47,9 +46,8 @@ export type {
  * otherwise, values can be passed through the batch. A write by ID does not
  * validate the query's values.
  *
- * Validate both with {@link defineBatchWorkerValidators}. The cursor type is
- * taken from the work query's `cursor` arg, and both return types are checked
- * against it.
+ * Validate both with {@link defineBatchWorkerValidators}. If the work query
+ * takes a `cursor` arg, its type is checked against both return types.
  *
  * @example
  * ```ts
@@ -68,7 +66,9 @@ export type {
  */
 export async function ping<
   Batch extends DefaultFunctionArgs,
-  Cursor = DefaultCursor,
+  // `never` if the work query has no cursor arg: then neither function can
+  // return one.
+  Cursor = never,
 >(
   ctx: MutationCtx | ActionCtx,
   component: ComponentApi,
