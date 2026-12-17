@@ -65,9 +65,9 @@ export const getBatch = internalQuery({
   args: vQueryArgs,
   returns: vQueryReturns,
   handler: async (ctx, { cursor }) => {
-    // Resume from after the last batch's commit timestamp.
-    // We don't delete events, so the cursor allows us to avoid
-    // handling scores multiple times.
+    // We don't delete events, so the cursor is how we page through them:
+    // resume from after the last batch's commit timestamp so no score is
+    // folded in twice.
     const events = await ctx.db
       .query("scoreEvents")
       .withIndex("insertedAt", (q) => q.gt("insertedAt", cursor ?? 0n))
@@ -129,8 +129,8 @@ export const getTotals = query({
   args: {},
   handler: async (ctx) => {
     const totals = await ctx.db.query("teamTotals").take(100);
-    // Scores still queued, waiting to be folded into the aggregates. Reading
-    // from the worker's cursor keeps this off the tombstones too.
+    // Scores still queued, waiting to be folded into the aggregates: everything
+    // past the worker's cursor.
     const from = ((await ctx.runQuery(components.batchWorker.lib.getCursor, {
       name: WORKER,
     })) ?? 0n) as bigint;

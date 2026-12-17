@@ -59,10 +59,8 @@ the next batch or `idle`, and a mutation that processes it. To ensure that the
 batch shape always matches between the query and the mutation, use
 `defineBatchWorkerValidators` to obtain argument and return validators.
 
-Alongside the batch, the query returns a **cursor** saying how far it got. The
-component commits it with the batch and hands it back as `args.cursor` next
-time, so each scan resumes where the last one stopped. See
-[why that matters](#why-is-a-cursor-necessary).
+The mutation deletes (or otherwise marks done) what it processed, so the next
+query naturally finds the next batch.
 
 ```ts
 import { v } from "convex/values";
@@ -76,9 +74,7 @@ const BATCH_SIZE = 10;
 export const addEvent = mutation({
   args: { value: v.number() },
   handler: async (ctx, { value }) => {
-    // `db.vars.commitTs` resolves at commit to an int64 ordered by commit
-    // order — that's what makes it safe to use as a cursor. See below.
-    await ctx.db.insert("events", { value, insertedAt: ctx.db.vars.commitTs });
+    await ctx.db.insert("events", { value });
     await ping(ctx, components.batchWorker, {
       name: "events", // distinct names give you independent queues
       workQuery: internal.example.getBatch,
@@ -94,12 +90,9 @@ const { vQueryArgs, vQueryReturns, vMutationArgs, vMutationReturns } =
 export const getBatch = internalQuery({
   args: vQueryArgs, // `name` lets one query serve many queues
   returns: vQueryReturns,
-  handler: async (ctx, { cursor }) => {
-    // Resume where the last batch stopped.
-    const events = await ctx.db
-      .query("events")
-      .withIndex("insertedAt", (q) => q.gte("insertedAt", cursor ?? 0n))
-      .take(BATCH_SIZE);
+  handler: async (ctx) => {
+    // Processed events are deleted, so the front of the table is the next batch.
+    const events = await ctx.db.query("events").take(BATCH_SIZE);
     if (events.length === 0) {
       return { kind: "idle" as const };
       // Or, if you know when the next item is due:
@@ -108,8 +101,6 @@ export const getBatch = internalQuery({
     return {
       kind: "work" as const,
       batch: { ids: events.map((e) => e._id) },
-      // Rows come back in commit order, so the last one is how far we got.
-      cursor: events.at(-1)!.insertedAt,
     };
   },
 });
@@ -239,15 +230,23 @@ await ping(ctx, components.batchWorker, {
 });
 ```
 
-### The cursor
+### Paginating with a cursor
 
-The component stores the cursor for you: whatever your work query returns
-alongside a batch comes back as `args.cursor` on the next call. It's committed
-in the same transaction as the batch, so if your worker mutation throws, the
-cursor stays where it was and the next query attempt will see the old cursor.
-You can also return it from the mutation if you don't know how much progress
-will be made ahead of time
+Most workers don't need a cursor: if the worker mutation deletes processed rows,
+or patches them out of the range the query scans (e.g. from `"pending"` to
+`"started"`), the next query simply reads from the front again.
+
+A cursor is for when the work query pages through data that stays in place — for
+instance an append-only log of events you fold into an aggregate and keep.
+Return a `cursor` alongside the batch and the component hands it back as
+`args.cursor` on the next call, so the scan resumes where the last one stopped.
+It's committed in the same transaction as the batch, so if your worker mutation
+throws, the cursor stays where it was and the next query attempt will see the
+old cursor. You can also return it from the mutation if you don't know how much
+progress will be made ahead of time
 ([see below](#adjusting-the-cursor-from-the-worker-mutation)).
+
+#### Commit timestamp cursors
 
 The default cursor type is a
 [commit timestamp](https://docs.convex.dev/database/advanced/commit-timestamp)
@@ -268,24 +267,20 @@ await ctx.db.insert("myWork", { updatedAt: ctx.db.vars.commitTs, ... });
 await ctx.db.patch("myWork", id, { updatedAt: ctx.db.vars.commitTs, ... });
 ```
 
-Tip: if you're scanning documents inserted in the past 5 minutes, do **not** use
-`_creationTime`. It's assigned when a mutation _starts_, so a row inserted by a
-slow mutation can land _behind_ rows the worker has already queried, violating
-cursor invariants.
+Tip: if you're paginating over documents inserted in the past 5 minutes, do
+**not** use `_creationTime`. It's assigned when a mutation _starts_, so a row
+inserted by a slow mutation can land _behind_ rows the worker has already
+queried, violating cursor invariants.
 
-**Scan commit timestamps with `gte`.** Everything inserted in a single mutation
-shares one commit timestamp, so a query scanning a batch of work can end in the
-middle of such a tie. The next scan should then continue at the same commitTs
-that it ended on. Note: this implies that you have another mechanism to avoid
-dual-processing documents. If this isn't possible, see the next section on other
-cursor types.
-
-Alternatively, you could ensure that you process everything at a given commitTs
-together by reading the remaining documents from that shared timestamp. So long
-as you know it will all fit into a single query, this provides the extra benefit
-of having work committed together to be processed together, which can have
-consistency benefits. See
-[the aggregate example](./example/convex/aggregates.ts).
+**Mind ties between commit timestamps.** Everything inserted in a single
+mutation shares one commit timestamp, so a query scanning a batch of work can
+end in the middle of such a tie. Either continue the next scan at the same
+commitTs with `gte` (which implies you have another mechanism to avoid
+dual-processing documents), or read the remaining documents at that shared
+timestamp so the batch ends on a boundary and scan with `gt`. So long as you
+know a tie will fit into a single query, the latter has the extra benefit of
+processing work committed together as a unit, which can have consistency
+benefits. See [the aggregate example](./example/convex/aggregates.ts).
 
 #### Other cursor types
 
@@ -334,25 +329,6 @@ To overwrite it, call `lib.setCursor` with a new value. To clear it, call
 recovery. The loop writes that document every iteration, so a call made while
 the worker is busy is liable to conflict. Note: it throws if the worker doesn't
 exist yet (if `ping` hasn't been called).
-
-#### Why is a cursor necessary?
-
-The reason to track a cursor is because of a technical nuance of how Convex
-currently tracks document changes. Internally, Convex stores previous versions
-of documents in indexes for some time (~5 minutes, liable to change). Old values
-will not be returned in results to JS, but it can slow down queries if they have
-to scan and discard thousands of these entries.
-
-In the simple example above, a `.take(BATCH_SIZE)` from the front of a table
-followed by deleting all of those documents results in the beinning of the
-table's index to be full of deleted documents, which the next query then scans
-before reaching the next batch of work.
-
-The solution is to keep a cursor to track your progress, and make your next
-query starting at the cursor, allowing it to skip over the region of the index
-full of previous versions or previously-handled work.
-
-[See this video for more details](https://youtu.be/pHrxmSjxLg8).
 
 ### Use Case: Updating denormalized aggregates
 
