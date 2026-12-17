@@ -224,7 +224,8 @@ Options:
 - `workQuery`: The query that returns the next batch of work, or `idle`.
 - `workerMutation`: The mutation that processes a batch.
 - `config`: Optional configuration for the worker. It's stored on the worker and
-  refreshed when it changes.
+  refreshed when a ping passes a different one. A ping without `config` keeps
+  the stored one.
 
 ```ts
 await ping(ctx, components.batchWorker, {

@@ -5,6 +5,7 @@ import type { MutationCtx, QueryCtx } from "./functions.js";
 import {
   type Config,
   DEFAULT_CONFIG,
+  nonNegative,
   MONITOR_REFRESH_WITHIN_MS,
   RUNNING_THRESHOLD_MS,
   MONITOR_LAG_MS,
@@ -65,7 +66,8 @@ export async function ping(
       status: { kind: "running" },
       stateId,
     });
-    const delayMs = args.config?.debounceMs ?? DEFAULT_CONFIG.debounceMs;
+    const delayMs =
+      nonNegative(args.config?.debounceMs) ?? DEFAULT_CONFIG.debounceMs;
     const worker = (await ctx.db.get("workers", workerId))!;
     await scheduleLoopRun(ctx, worker, { delayMs });
     return;
@@ -159,7 +161,8 @@ async function wake(ctx: MutationCtx, worker: Doc<"workers">): Promise<void> {
     state.runnerId &&
     (await ctx.db.system.get("_scheduled_functions", state.runnerId));
   // Possibly wait for a debounce window before running
-  const delayMs = worker.config.debounceMs ?? DEFAULT_CONFIG.debounceMs;
+  const delayMs =
+    nonNegative(worker.config.debounceMs) ?? DEFAULT_CONFIG.debounceMs;
   await ctx.db.patch("workers", worker._id, { status: { kind: "running" } });
   // Rescheduling would run at `now + delayMs`; if the pending run is already
   // sooner than that (or imminent), canceling it would only delay work.
