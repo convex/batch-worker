@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.8
+
+### Patch Changes
+
+- - A `ping` without `config` keeps the stored config instead of resetting it.
+  - A negative delay (`debounceMs`, `timeoutMs`, `pollIntervalMs`) counts as 0
+    instead of making the scheduler throw on every attempt.
+
 ## 0.3.7
 
 ### Patch Changes

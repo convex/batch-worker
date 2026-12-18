@@ -6,7 +6,7 @@
   "bugs": {
     "url": "https://github.com/convex/batch-worker/issues"
   },
-  "version": "0.3.7",
+  "version": "0.3.8",
   "license": "Apache-2.0",
   "keywords": [
     "convex",
