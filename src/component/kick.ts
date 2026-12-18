@@ -68,7 +68,11 @@ export async function ping(
       stateId,
     });
     const worker = (await ctx.db.get("workers", workerId))!;
-    await scheduleLoopRun(ctx, worker, { delayMs, bumpWorkTs: true });
+    await scheduleLoopRun(ctx, worker, {
+      delayMs,
+      bumpWorkTs: true,
+      waitStartMs: Date.now(),
+    });
     return;
   }
 
@@ -89,7 +93,8 @@ export async function ping(
   }
   // Read after the replace: a ping without config keeps the stored debounce.
   const delayMs = debounceOf(worker.config);
-  // A shorter debounce may pull a pending run earlier, even while running.
+  // The debounce is the longest a woken worker sleeps, so a shorter one may
+  // pull a pending run earlier, even while running.
   const debounceDecreased = delayMs < previousDelayMs;
   if (
     worker.status.kind === "stopped" ||
@@ -162,9 +167,12 @@ export async function stop(ctx: MutationCtx, name: string): Promise<void> {
 
 /**
  * Wake a worker on ping/start: mark it running and make sure a loop run is
- * scheduled within the debounce window. If one already is, keep it (canceling
- * would only delay work); otherwise cancel and reschedule for `now +
- * debounceMs`.
+ * scheduled no later than `delayMs` after its wait began. If one already is,
+ * keep it (canceling would only delay work); otherwise cancel and reschedule.
+ *
+ * The wait begins now, unless a running worker already recorded when an
+ * earlier wake began it. A ping that lowers the debounce then counts the
+ * shorter one from that start, and runs now if it has already passed.
  */
 async function wake(
   ctx: MutationCtx,
@@ -176,12 +184,16 @@ async function wake(
   const loop =
     state.runnerId &&
     (await ctx.db.system.get("_scheduled_functions", state.runnerId));
+  // Runs the loop scheduled itself record no start, so those count from now.
+  const waitStartMs =
+    (worker.status.kind === "running" ? state.waitStartMs : undefined) ?? now;
+  const targetTime = Math.max(now, waitStartMs + delayMs);
   await ctx.db.patch("workers", worker._id, { status: { kind: "running" } });
-  // Rescheduling would run at `now + delayMs`; if the pending run is already
-  // sooner than that (or imminent), canceling it would only delay work.
+  // Rescheduling would run at `targetTime`; if the pending run is already that
+  // soon (or imminent), canceling it would only delay work.
   if (
     loop?.state.kind === "pending" &&
-    loop.scheduledTime < now + Math.max(delayMs, RUNNING_THRESHOLD_MS)
+    loop.scheduledTime <= Math.max(targetTime, now + RUNNING_THRESHOLD_MS)
   ) {
     ctx.log.debug(
       `[wake] "${worker.name}" already scheduled to run sooner — keeping it`,
@@ -189,12 +201,17 @@ async function wake(
     // The kept run gets a fresh cooldown window too.
     await ctx.db.patch("workerState", state._id, {
       lastWorkTs: Math.max(state.lastWorkTs, loop.scheduledTime),
+      waitStartMs,
     });
     return;
   }
   ctx.log.debug(`[wake] "${worker.name}" interrupting wait`);
   if (loop) await cancelIfPending(ctx, loop._id);
-  await scheduleLoopRun(ctx, worker, { delayMs, bumpWorkTs: true });
+  await scheduleLoopRun(ctx, worker, {
+    delayMs: targetTime - now,
+    bumpWorkTs: true,
+    waitStartMs,
+  });
 }
 
 // ── Scheduling the loop ────────────────────────────────────────────────────
@@ -251,6 +268,8 @@ async function scheduleLoopRun(
     delayMs: number;
     bumpWorkTs?: true;
     cursor?: Value | undefined;
+    // Set by a wake. Left out, the run has no recorded wait start.
+    waitStartMs?: number;
   },
 ): Promise<void> {
   const state = await getOrCreateWorkerState(ctx, worker);
@@ -269,6 +288,7 @@ async function scheduleLoopRun(
       ? { lastWorkTs: targetTime }
       : // Ensure lastWork is never beyond when the loop executes
         { lastWorkTs: Math.min(state.lastWorkTs, targetTime) }),
+    waitStartMs: opts.waitStartMs,
     ...(opts.cursor !== undefined ? { cursor: opts.cursor } : {}),
   });
 

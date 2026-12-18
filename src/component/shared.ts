@@ -41,8 +41,11 @@ export function nonNegative(ms: number | undefined): number | undefined {
  */
 export const vConfig = v.object({
   /**
-   * How long the loop waits before its first batch after being started from
-   * idle. Lets a burst of inserts accumulate so they're processed together.
+   * The longest the loop sleeps before its first batch after being started
+   * from idle. Lets a burst of inserts accumulate so they're processed
+   * together. An upper bound, not a guarantee: a run already scheduled sooner
+   * is kept. Lowering it moves a pending run up to this long after the wait
+   * began, or to now if that has passed.
    */
   debounceMs: v.number(),
   /**
@@ -213,6 +216,8 @@ function vWorkerResultFor<C extends Validator<any, "required", any>>(
        * Don't run again for at least this long. Use to debounce / batch.
        * Pings are ignored meanwhile, except one that lowers
        * `config.debounceMs`, which reschedules the run for its shorter delay.
+       * `kick` and stop/start also run sooner, so a strict rate limit should
+       * store when the next call is allowed and check it.
        */
       debounceMs: v.optional(v.number()),
       /**
