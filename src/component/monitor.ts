@@ -15,9 +15,10 @@ import { STUCK_RUNNER_GRACE_MS } from "./shared.js";
  * only fires if the loop failed to run on time:
  *  - loop runner stuck pending in the past (running or waiting) → cancel it
  *    and restart the loop.
- *  - worker stopped/idle → nothing to watch, clear ourselves.
- *  - loop runner dead → restart the loop.
+ *  - worker stopped or fully idle (no scheduled wake-up) → nothing to watch,
+ *    clear ourselves.
  *  - loop runner scheduled → we fired early; re-arm behind it.
+ *  - loop runner dead (running or waiting) → restart the loop.
  */
 export const monitor = internalMutation({
   args: { name: v.string() },
@@ -56,7 +57,12 @@ export const monitor = internalMutation({
       return;
     }
 
-    if (worker.status.kind !== "running") {
+    // Stopped workers and fully idle workers (no scheduled wake-up) have
+    // nothing to watch. A waiting worker (`idle` with a `runnerId`) still has
+    // a scheduled wake-up that must be monitored in case it fails or stalls.
+    const waiting =
+      worker.status.kind === "idle" && state.runnerId !== undefined;
+    if (worker.status.kind !== "running" && !waiting) {
       await cancelMonitor(ctx, state);
       ctx.log.debug(`[monitor] "${name}" ${worker.status.kind}, no-op`);
       return;
