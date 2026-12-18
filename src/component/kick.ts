@@ -69,7 +69,7 @@ export async function ping(
     const delayMs =
       nonNegative(args.config?.debounceMs) ?? DEFAULT_CONFIG.debounceMs;
     const worker = (await ctx.db.get("workers", workerId))!;
-    await scheduleLoopRun(ctx, worker, { delayMs });
+    await scheduleLoopRun(ctx, worker, { delayMs, bumpWorkTs: true });
     return;
   }
 
@@ -181,7 +181,7 @@ async function wake(ctx: MutationCtx, worker: Doc<"workers">): Promise<void> {
   }
   ctx.log.debug(`[wake] "${worker.name}" interrupting wait`);
   if (loop) await cancelIfPending(ctx, loop._id);
-  await scheduleLoopRun(ctx, worker, { delayMs, lastWorkTs: now + delayMs });
+  await scheduleLoopRun(ctx, worker, { delayMs, bumpWorkTs: true });
 }
 
 // ── Scheduling the loop ────────────────────────────────────────────────────
@@ -191,18 +191,16 @@ export async function continueRunning(
   ctx: MutationCtx,
   worker: Doc<"workers">,
   delayMs: number,
-  opts?: { lastWorkTs?: number | undefined; cursor?: Value | undefined },
+  opts?: { bumpWorkTs?: true; cursor?: Value | undefined },
 ): Promise<void> {
-  let lastWorkTs = opts?.lastWorkTs;
   if (worker.status.kind !== "running") {
     await ctx.db.patch("workers", worker._id, { status: { kind: "running" } });
     // Entering running starts a fresh cooldown window.
-    lastWorkTs = Date.now() + delayMs;
+    opts = { ...opts, bumpWorkTs: true };
   }
   await scheduleLoopRun(ctx, worker, {
+    ...opts,
     delayMs,
-    lastWorkTs,
-    cursor: opts?.cursor,
   });
 }
 
@@ -214,12 +212,8 @@ export async function scheduleWaiting(
   ctx: MutationCtx,
   worker: Doc<"workers">,
   timeoutMs: number,
-  lastWorkTs?: number,
 ): Promise<void> {
-  await scheduleLoopRun(ctx, worker, {
-    delayMs: timeoutMs,
-    lastWorkTs,
-  });
+  await scheduleLoopRun(ctx, worker, { delayMs: timeoutMs });
   await ctx.db.patch("workers", worker._id, { status: { kind: "idle" } });
 }
 
@@ -242,7 +236,7 @@ async function scheduleLoopRun(
   worker: Doc<"workers">,
   opts: {
     delayMs: number;
-    lastWorkTs?: number | undefined;
+    bumpWorkTs?: true;
     cursor?: Value | undefined;
   },
 ): Promise<void> {
@@ -258,8 +252,8 @@ async function scheduleLoopRun(
   await ctx.db.patch("workerState", state._id, {
     generation,
     runnerId,
-    ...(opts.lastWorkTs !== undefined
-      ? { lastWorkTs: opts.lastWorkTs }
+    ...(opts.bumpWorkTs
+      ? { lastWorkTs: targetTime }
       : // Ensure lastWork is never beyond when the loop executes
         { lastWorkTs: Math.min(state.lastWorkTs, targetTime) }),
     ...(opts.cursor !== undefined ? { cursor: opts.cursor } : {}),
