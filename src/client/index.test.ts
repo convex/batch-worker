@@ -557,6 +557,27 @@ describe("Delays and config from the app", () => {
     expect(await t.query(api.worker.remaining, {})).toBe(0);
   });
 
+  test("a ping with a shorter debounce cuts short a debounce the worker mutation returned", async () => {
+    const t = createTest();
+    steer = { debounceMs: 30000 };
+    await t.mutation(api.worker.enqueueSteered, { value: 1, debounceMs: 5000 });
+    vi.advanceTimersByTime(5001);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
+
+    // The same debounce again leaves the 30s wait alone.
+    await t.mutation(api.worker.enqueueSteered, { value: 2, debounceMs: 5000 });
+    vi.advanceTimersByTime(1000);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(1);
+
+    // A lower one reschedules the run for its own delay.
+    await t.mutation(api.worker.enqueueSteered, { value: 3, debounceMs: 1000 });
+    vi.advanceTimersByTime(1001);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
+  });
+
   test("a negative debounceMs in the ping config counts as 0", async () => {
     const t = createTest();
     await t.mutation(api.worker.enqueueSteered, { value: 1, debounceMs: -5 });

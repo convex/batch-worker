@@ -210,8 +210,9 @@ function vWorkerResultFor<C extends Validator<any, "required", any>>(
     v.null(),
     v.object({
       /**
-       * Don't run again — and ignore pings — for at least this long. Use to
-       * debounce / batch.
+       * Don't run again for at least this long. Use to debounce / batch.
+       * Pings are ignored meanwhile, except one that lowers
+       * `config.debounceMs`, which reschedules the run for its shorter delay.
        */
       debounceMs: v.optional(v.number()),
       /**
