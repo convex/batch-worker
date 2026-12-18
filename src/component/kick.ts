@@ -53,6 +53,8 @@ export async function ping(
 ): Promise<void> {
   const worker = await getWorker(ctx, args.name);
 
+  const delayMs =
+    nonNegative(args.config?.debounceMs) ?? DEFAULT_CONFIG.debounceMs;
   if (!worker) {
     const stateId = await ctx.db.insert("workerState", {
       generation: 0n,
@@ -66,13 +68,14 @@ export async function ping(
       status: { kind: "running" },
       stateId,
     });
-    const delayMs =
-      nonNegative(args.config?.debounceMs) ?? DEFAULT_CONFIG.debounceMs;
     const worker = (await ctx.db.get("workers", workerId))!;
     await scheduleLoopRun(ctx, worker, { delayMs, bumpWorkTs: true });
     return;
   }
 
+  const debounceDecreased =
+    args.config?.debounceMs !== undefined &&
+    delayMs < (worker.config.debounceMs ?? 0);
   if (
     args.workQuery !== worker.workQuery ||
     args.workerMutation !== worker.workerMutation ||
@@ -87,11 +90,14 @@ export async function ping(
     }
     await ctx.db.replace("workers", worker._id, worker);
   }
-  if (worker.status.kind !== "idle") {
+  if (
+    worker.status.kind === "stopped" ||
+    (worker.status.kind === "running" && !debounceDecreased)
+  ) {
     ctx.log.debug(`[ping] "${worker.name}" ${worker.status.kind} — no-op`);
     return;
   }
-  await wake(ctx, worker);
+  await wake(ctx, worker, { delayMs });
 }
 
 /**
@@ -106,7 +112,7 @@ export async function start(ctx: MutationCtx, name: string): Promise<void> {
     ctx.log.debug(`[start] "${worker.name}" ${status.kind} — no-op`);
     return;
   }
-  await wake(ctx, worker);
+  await wake(ctx, worker, { delayMs: 0 });
 }
 
 /**
@@ -154,15 +160,16 @@ export async function stop(ctx: MutationCtx, name: string): Promise<void> {
  * would only delay work); otherwise cancel and reschedule for `now +
  * debounceMs`.
  */
-async function wake(ctx: MutationCtx, worker: Doc<"workers">): Promise<void> {
+async function wake(
+  ctx: MutationCtx,
+  worker: Doc<"workers">,
+  { delayMs }: { delayMs: number },
+): Promise<void> {
   const state = await getOrCreateWorkerState(ctx, worker);
   const now = Date.now();
   const loop =
     state.runnerId &&
     (await ctx.db.system.get("_scheduled_functions", state.runnerId));
-  // Possibly wait for a debounce window before running
-  const delayMs =
-    nonNegative(worker.config.debounceMs) ?? DEFAULT_CONFIG.debounceMs;
   await ctx.db.patch("workers", worker._id, { status: { kind: "running" } });
   // Rescheduling would run at `now + delayMs`; if the pending run is already
   // sooner than that (or imminent), canceling it would only delay work.
