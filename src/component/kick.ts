@@ -197,7 +197,7 @@ export async function continueRunning(
   if (worker.status.kind !== "running") {
     await ctx.db.patch("workers", worker._id, { status: { kind: "running" } });
     // Entering running starts a fresh cooldown window.
-    lastWorkTs = Math.max(lastWorkTs ?? 0, Date.now() + delayMs);
+    lastWorkTs = Date.now() + delayMs;
   }
   await scheduleLoopRun(ctx, worker, {
     delayMs,
@@ -248,17 +248,20 @@ async function scheduleLoopRun(
 ): Promise<void> {
   const state = await getOrCreateWorkerState(ctx, worker);
   const generation = state.generation + 1n;
-  const runnerId = await ctx.scheduler.runAfter(
-    opts.delayMs,
-    internal.loop.loop,
-    { name: worker.name, generation },
-  );
+  const targetTime = Date.now() + opts.delayMs;
+  const runnerId = await ctx.scheduler.runAt(targetTime, internal.loop.loop, {
+    name: worker.name,
+    generation,
+  });
   // The cursor rides along on the patch this already does every iteration.
   // `undefined` leaves the stored cursor as it was.
   await ctx.db.patch("workerState", state._id, {
     generation,
     runnerId,
-    ...(opts.lastWorkTs !== undefined ? { lastWorkTs: opts.lastWorkTs } : {}),
+    ...(opts.lastWorkTs !== undefined
+      ? { lastWorkTs: opts.lastWorkTs }
+      : // Ensure lastWork is never beyond when the loop executes
+        { lastWorkTs: Math.min(state.lastWorkTs, targetTime) }),
     ...(opts.cursor !== undefined ? { cursor: opts.cursor } : {}),
   });
 
