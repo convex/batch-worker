@@ -118,7 +118,7 @@ export async function start(ctx: MutationCtx, name: string): Promise<void> {
     ctx.log.debug(`[start] "${worker.name}" ${status.kind} — no-op`);
     return;
   }
-  await wake(ctx, worker, { delayMs: 0 });
+  await wake(ctx, worker, { delayMs: debounceOf(worker.config) });
 }
 
 /**
