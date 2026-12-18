@@ -149,11 +149,10 @@ consuming them.
 
 In general, treat the work query and the worker mutation as **two separate
 transactions**. The query may (in the future) read an older database snapshot
-than the mutation, meaning they could have changed or been deleted between the
-query and mutation if other. As such, if the data may have been modified by
-other mutations concurrently, it's best practice to return IDs from the query
-and re-validate invariants in the mutation when processing data that might be
-changed from other mutations. In the example above, for example, we fetch the
+than the mutation, meaning documents could have changed or been deleted between
+the query and mutation. As such, if the data may be modified by other mutations
+concurrently, it's best practice to return IDs from the query and re-validate
+invariants in the mutation. In the example above, for example, we fetch the
 latest value and check that the event still exists. If your batch data are not
 updated by other mutations, it's ok to pass values directly between the query
 and mutation. Tip: document these assumptions.
@@ -196,11 +195,12 @@ Returning `{ debounceMs }` from the worker mutation to throttle the loop:
 export const processBatch = internalMutation({
   args: vMutationArgs,
   returns: vMutationReturns,
-  handler: async (ctx, args) => {
+  handler: async (ctx, { ids }) => {
     // ...handle batch
 
-    if (args.isDone) {
-      // Don't run again — and ignore pings — for at least this long (debounce).
+    if (ids.length < BATCH_SIZE) {
+      // That was the last of the queue. Don't run again — and ignore pings —
+      // for at least this long (debounce).
       return { debounceMs: 30_000 };
     }
   },
@@ -211,12 +211,17 @@ Returning `timeoutMs` from a work query to ensure it wakes up after some time
 unless `ping` wakes it before then.
 
 ```ts
-export const getBatch = internalQuery({
+const { vQueryArgs, vQueryReturns } = defineBatchWorkerValidators({
+  batch: { ids: v.array(v.id("scheduledWork")) },
+});
+
+export const getDueBatch = internalQuery({
   args: vQueryArgs,
   returns: vQueryReturns,
-  handler: async (ctx, args) => {
-    const toProcess = await ctx.db.query("scheduledWork")
-      .withIndex("due", q => q.lte("due", Date.now()))
+  handler: async (ctx) => {
+    const toProcess = await ctx.db
+      .query("scheduledWork")
+      .withIndex("due", (q) => q.lte("due", Date.now()))
       .take(BATCH_SIZE);
     if (toProcess.length === 0) {
       const next = await ctx.db.query("scheduledWork").withIndex("due").first();
@@ -227,8 +232,11 @@ export const getBatch = internalQuery({
       }
       return { kind: "idle" as const };
     }
-    return { batch: toProcess, kind: "work" as const };
-  }
+    return {
+      kind: "work" as const,
+      batch: { ids: toProcess.map((work) => work._id) },
+    };
+  },
 });
 ```
 
