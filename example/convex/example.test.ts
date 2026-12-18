@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { initConvexTest } from "./setup.test";
-import { api, components, internal } from "./_generated/api";
+import { api, internal } from "./_generated/api";
 
 describe("example worker", () => {
   beforeEach(() => {
@@ -26,11 +26,9 @@ describe("example worker", () => {
     const ids = await t.run(async (ctx) => {
       const first = await ctx.db.insert("events", {
         value: 1,
-        insertedAt: ctx.db.vars.commitTs,
       });
       const second = await ctx.db.insert("events", {
         value: 2,
-        insertedAt: ctx.db.vars.commitTs,
       });
       return [first, second];
     });
@@ -93,17 +91,12 @@ describe("example worker", () => {
     });
   });
 
-  test("strands nothing when a batch boundary lands inside one transaction", async () => {
+  test("drains a burst inserted by one transaction across batches", async () => {
     const t = initConvexTest();
-    // Every row a single mutation inserts shares one commit timestamp, so these
-    // 25 events are one tie and BATCH_SIZE (10) splits it. That's what makes the
-    // cursor inclusive (`gte`): `gt` would skip the rest of the tie.
+    // BATCH_SIZE (10) splits these 25 events across several batches.
     await t.run(async (ctx) => {
       for (let i = 0; i < 25; i++) {
-        await ctx.db.insert("events", {
-          value: 2,
-          insertedAt: ctx.db.vars.commitTs,
-        });
+        await ctx.db.insert("events", { value: 2 });
       }
     });
     // addEvent both inserts and pings, so this also wakes the loop.
@@ -115,69 +108,5 @@ describe("example worker", () => {
       count: 26,
       pending: 0,
     });
-    // `pending` counts from the cursor, so check the table itself for rows the
-    // cursor might have skipped past.
-    const left = await t.run((ctx) => ctx.db.query("events").collect());
-    expect(left).toEqual([]);
-  });
-
-  test("advances the cursor to the last event it processed", async () => {
-    const t = initConvexTest();
-    await t.mutation(api.example.addEvent, { value: 1 });
-    await t.mutation(api.example.addEvent, { value: 2 });
-    // The loop hasn't run yet, so the events (and their resolved timestamps)
-    // are still there to compare against.
-    const inserted = await t.run((ctx) =>
-      ctx.db.query("events").withIndex("insertedAt").collect(),
-    );
-    const lastInsertedAt = inserted.at(-1)!.insertedAt;
-    expect(typeof lastInsertedAt).toBe("bigint");
-
-    await t.finishAllScheduledFunctions(vi.runAllTimers);
-
-    const cursor = await t.run((ctx) =>
-      ctx.runQuery(components.batchWorker.lib.getCursor, { name: "events" }),
-    );
-    expect(cursor).toBe(lastInsertedAt);
-  });
-
-  test("leaves events behind the cursor alone", async () => {
-    const t = initConvexTest();
-    // The cursor lives on the worker, so it has to exist before we can park it.
-    await t.mutation(api.example.addEvent, { value: 1 });
-    await t.finishAllScheduledFunctions(vi.runAllTimers);
-
-    // Insert an event without pinging, so the loop doesn't pick it up.
-    await t.run(async (ctx) => {
-      await ctx.db.insert("events", {
-        value: 100,
-        insertedAt: ctx.db.vars.commitTs,
-      });
-    });
-    // Park the cursor past that event, as if a previous run had processed it.
-    // (Its timestamp only resolves once the inserting transaction commits, so
-    // this has to be a second transaction.)
-    await t.run(async (ctx) => {
-      const [old] = await ctx.db
-        .query("events")
-        .withIndex("insertedAt")
-        .collect();
-      await ctx.runMutation(components.batchWorker.lib.setCursor, {
-        name: "events",
-        cursor: (old.insertedAt as bigint) + 1n,
-      });
-    });
-
-    await t.mutation(api.example.addEvent, { value: 5 });
-    await t.finishAllScheduledFunctions(vi.runAllTimers);
-
-    // Only the new event was summed — the scan really does start at the cursor.
-    expect(await t.query(api.example.getTotals, {})).toEqual({
-      total: 6,
-      count: 2,
-      pending: 0,
-    });
-    const left = await t.run((ctx) => ctx.db.query("events").collect());
-    expect(left.map((e) => e.value)).toEqual([100]);
   });
 });

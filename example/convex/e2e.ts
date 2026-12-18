@@ -26,10 +26,6 @@ export const reset = mutation({
       const docs = await ctx.db.query(table).collect();
       for (const d of docs) await ctx.db.delete(table, d._id);
     }
-    // Clear this worker's cursor too, so the next scenario starts from scratch.
-    await ctx.runMutation(components.batchWorker.lib.setCursor, {
-      name: WORKER,
-    });
   },
 });
 
@@ -61,12 +57,11 @@ const { vQueryArgs, vQueryReturns, vMutationArgs } =
 export const getBatch = internalQuery({
   args: vQueryArgs,
   returns: vQueryReturns,
-  handler: async (ctx, { cursor }) => {
-    // Resume from the cursor so batch reads stay a fixed size no matter how
-    // many rows (and tombstones) the harness has already churned through.
+  handler: async (ctx) => {
+    // Processed events are deleted, so the front of the index is the next batch.
     const events = await ctx.db
       .query("e2eEvents")
-      .withIndex("updatedAt", (q) => q.gte("updatedAt", cursor ?? 0n))
+      .withIndex("updatedAt")
       .take(BATCH_SIZE);
     if (events.length === 0) {
       return { kind: "idle" as const };
@@ -76,7 +71,6 @@ export const getBatch = internalQuery({
       batch: {
         ids: events.map((e) => e._id),
       },
-      cursor: events.at(-1)!.updatedAt,
     };
   },
 });
@@ -112,15 +106,7 @@ export const samples = query({
 export const pending = query({
   args: {},
   handler: async (ctx) => {
-    const from = ((await ctx.runQuery(components.batchWorker.lib.getCursor, {
-      name: WORKER,
-    })) ?? 0n) as bigint;
-    return (
-      await ctx.db
-        .query("e2eEvents")
-        .withIndex("updatedAt", (q) => q.gte("updatedAt", from))
-        .take(100000)
-    ).length;
+    return (await ctx.db.query("e2eEvents").take(100000)).length;
   },
 });
 

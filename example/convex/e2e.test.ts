@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { initConvexTest } from "./setup.test";
-import { api, components } from "./_generated/api";
+import { api } from "./_generated/api";
 
 describe("e2e harness worker", () => {
   beforeEach(() => {
@@ -22,16 +22,12 @@ describe("e2e harness worker", () => {
     expect(samples.map((s) => s.batchSize)).toEqual([25, 25, 10]);
   });
 
-  test("reset clears the cursor, and the worker picks up from scratch", async () => {
+  test("reset clears samples, and the worker picks up from scratch", async () => {
     const t = initConvexTest();
     await t.mutation(api.e2e.enqueue, { count: 5 });
     await t.finishAllScheduledFunctions(vi.runAllTimers);
 
     await t.mutation(api.e2e.reset, {});
-    const cursor = await t.run((ctx) =>
-      ctx.runQuery(components.batchWorker.lib.getCursor, { name: "e2e" }),
-    );
-    expect(cursor).toBeNull();
     expect(await t.query(api.e2e.samples, {})).toEqual([]);
 
     await t.mutation(api.e2e.enqueue, { count: 3 });

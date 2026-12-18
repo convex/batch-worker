@@ -78,9 +78,9 @@ describe("rate-limited LLM batches", () => {
 
   test("claims every request once when one transaction's requests span batches", async () => {
     const t = initConvexTest();
-    // 11 requests in one transaction — one commit timestamp, split by
-    // BATCH_SIZE (5). These are claimed (patched to "started"), not deleted, so
-    // the cursor has to resume inside the tie without skipping the rest of it.
+    // 11 requests in one transaction, split across batches by BATCH_SIZE (5).
+    // These are claimed (patched to "started"), not deleted, so each batch has
+    // to see the previous batch's claims.
     await t.run(async (ctx) => {
       for (let i = 0; i < 11; i++) {
         await ctx.db.insert("llmRequests", {

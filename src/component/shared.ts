@@ -112,10 +112,11 @@ export type BatchQueryArgs<Cursor = DefaultCursor> = {
  * processing depends on changes by other writers. Values can be passed through
  * when they cannot change before processing or older values are acceptable.
  *
- * Alongside a batch, return a `cursor` saying how far this batch got. The
- * component commits it with the batch, and hands it back as `args.cursor` on
- * the next call so the scan resumes there. It is committed only if the worker
- * mutation commits.
+ * If the query pages through data that stays in place (rather than the worker
+ * deleting or claiming what it processes), return a `cursor` alongside a batch
+ * saying how far this batch got. The component commits it with the batch, and
+ * hands it back as `args.cursor` on the next call so the scan resumes there. It
+ * is committed only if the worker mutation commits.
  *
  * `idle` ends the loop until a ping wakes it, so it carries no cursor. To skip
  * past a stretch you scanned and found nothing to do in, return `work` with an
