@@ -92,7 +92,7 @@ const { vQueryArgs, vQueryReturns, vMutationArgs, vMutationReturns } =
 
 // Return the next batch of work, or `idle` when there's nothing to do.
 export const getBatch = internalQuery({
-  args: vQueryArgs, // `name` lets one query serve many queues
+  args: vQueryArgs,
   returns: vQueryReturns,
   handler: async (ctx, { cursor }) => {
     // Resume where the last batch stopped.
@@ -102,8 +102,6 @@ export const getBatch = internalQuery({
       .take(BATCH_SIZE);
     if (events.length === 0) {
       return { kind: "idle" as const };
-      // Or, if you know when the next item is due:
-      // return { kind: "idle" as const, timeoutMs: 30_000 };
     }
     return {
       kind: "work" as const,
@@ -125,7 +123,7 @@ export const processBatch = internalMutation({
       if (!event) continue; // deleted by another mutation
       // ... do the work (sum, schedule downstream jobs, etc.)
 
-      // Important: clean up processed work to exclude it from the next query.
+      // Clean up processed work to exclude it from the next query.
       await ctx.db.delete("events", id);
     }
     // Returning nothing re-runs the query for the next batch immediately.
@@ -136,9 +134,9 @@ export const processBatch = internalMutation({
 ### Find work in the query, process it in the mutation
 
 The Batch Worker splits up work into a query and mutation in order to isolate
-reads which are likely to conflict from the processing of those documents. For
-example, reading a range of documents to process while new documents are being
-inserted.
+conflict-prone reads from the processing of those documents. For example,
+reading documents from a range where new documents are being inserted, then
+consuming them.
 
 - The **work query** runs as a snapshot read that takes **no read
   dependencies**. It can scan a queue (`.take(BATCH_SIZE)` over an index)
@@ -150,15 +148,18 @@ inserted.
   query's **range**.
 
 In general, treat the work query and the worker mutation as **two separate
-transactions**[^1]. In the future they may read from different database
-snapshots, meaning they could have changed or been deleted between the query and
-mutation. As such, it's best practice to return IDs from the query and
-re-validate invariants in the mutation when processing data that might be
-changed from other mutations. In the example above, for example, we fetch the
-latest value and check that the event still exists.
+transactions**. The query may (in the future) read an older database snapshot
+than the mutation, meaning documents could have changed or been deleted between
+the query and mutation. As such, if the data may be modified by other mutations
+concurrently, it's best practice to return IDs from the query and re-validate
+invariants in the mutation. In the example above, for example, we fetch the
+latest value and check that the event still exists. If your batch data are not
+updated by other mutations, it's ok to pass values directly between the query
+and mutation. Tip: document these assumptions.
 
-If your batch data are not updated by other mutations, it's ok to pass values
-directly between the query and mutation. Tip: document these assumptions.
+Note: The query will not be more stale than the previous round's mutation. If a
+batch deletes rows or marks them started, the next query will observe those
+changes to exclude that work from its results.
 
 ```ts
 // Mutation: re-validate data before applying effects.
@@ -170,43 +171,88 @@ for (const id of ids) {
 }
 ```
 
-[^1]:
-    The query may (in the future) read an older database snapshot than the
-    mutation, though it will still read the writes of the previous round's
-    mutation. If a batch deletes rows or marks them started, the next query will
-    observe those changes to easily exclude that work from its results.
+### Debouncing, timeouts, and cooldowns
 
-### Steering the loop dynamically
+There are three ways that the worker "sleeps":
 
-Your worker mutation may return `{ debounceMs }` to throttle the loop:
+1. `debounceMs` returned by the worker or passed to `ping`. This will keep the
+   worker marked as "running" but delay executing the next batch for this long.
+   This allows more work to accumulate before handling a batch, and can also
+   avoid idle executions if you know the first batch isn't worth running for
+   some amount of time after the first ping. Note: ping is ignored if the worker
+   is already running or scheduled for sooner than the debounce period.
+2. `timeoutMs` returned by the query allows your query to be re-run after some
+   amount of time if it doesn't receive a `ping` before then. Unlike debouncing,
+   during this time the worker may go idle, allowing interruption via `ping`.
+3. When the worker is transitioning from "running" to "idle" it will poll a few
+   times for new work to decrease conflicts with `ping`s trying to start it
+   while it's shutting down. The work query can return variables to control the
+   polling period and overall "cooldown" duration.
+
+Returning `{ debounceMs }` from the worker mutation to throttle the loop:
 
 ```ts
-return {
-  // Don't run again — and ignore pings — for at least this long (debounce).
-  debounceMs: 30_000,
-};
+export const processBatch = internalMutation({
+  args: vMutationArgs,
+  returns: vMutationReturns,
+  handler: async (ctx, { ids }) => {
+    // ...handle batch
+
+    if (ids.length < BATCH_SIZE) {
+      // That was the last of the queue. Don't run again — and ignore pings —
+      // for at least this long (debounce).
+      return { debounceMs: 30_000 };
+    }
+  },
+});
 ```
 
-(This return value spaces out batches while the loop is running; the ping's
-`config.debounceMs` below is the delay when waking from idle, so a burst of
-inserts can accumulate into one batch.) A ping "missed" during a debounce is
-harmless: when the debounce elapses, the loop always re-runs your work query, so
-anything inserted meanwhile is picked up.
+Returning `timeoutMs` from a work query to ensure it wakes up after some time
+unless `ping` wakes it before then.
 
-Similarly, when there's no work your query can return
-`{ kind: "idle", timeoutMs }` to ensure it wakes up after some time even if
-`ping` is not called. A ping still wakes it immediately.
+```ts
+const { vQueryArgs, vQueryReturns } = defineBatchWorkerValidators({
+  batch: { ids: v.array(v.id("scheduledWork")) },
+});
+
+export const getDueBatch = internalQuery({
+  args: vQueryArgs,
+  returns: vQueryReturns,
+  handler: async (ctx) => {
+    const toProcess = await ctx.db
+      .query("scheduledWork")
+      .withIndex("due", (q) => q.lte("due", Date.now()))
+      .take(BATCH_SIZE);
+    if (toProcess.length === 0) {
+      const next = await ctx.db.query("scheduledWork").withIndex("due").first();
+      if (next) {
+        // Ensure we run at least as soon as the next task.
+        // But if something adds a sooner task and calls ping, run then.
+        return { timeoutMs: next.due - Date.now(), kind: "idle" as const };
+      }
+      return { kind: "idle" as const };
+    }
+    return {
+      kind: "work" as const,
+      batch: { ids: toProcess.map((work) => work._id) },
+    };
+  },
+});
+```
+
+Adjusting the "cooldown" period from the work query:
 
 ```ts
 return {
   kind: "idle",
   // Keep polling this long before transitioning to idle.
+  // Warning: decreasing this to < 1000ms can lead to OCCs for `ping`.
   cooldownMs: 10_000,
   // How often to poll while cooling down.
+  // Note: correlated with mean ingestion latency when mostly idle.
   pollIntervalMs: 250,
-  // After cooling down, wake again after at most this long even if no ping
-  // arrives. Measured from this query response, so re-run it each query if you
-  // want it to track a fixed deadline. A ping still wakes it sooner.
+  // After cooling down, wake again after at most this long.
+  // Uses value from last cooldown query execution.
   timeoutMs: 60_000,
 };
 ```
