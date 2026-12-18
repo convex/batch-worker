@@ -497,10 +497,10 @@ describe("Delays and config from the app", () => {
     vi.useRealTimers();
   });
 
-  // Run whatever is due now, and whatever that schedules for now.
+  // With a frozen clock, convex-test can place each immediate run 1 ms ahead.
   async function settle(t: ReturnType<typeof createTest>) {
     for (let i = 0; i < 5; i++) {
-      vi.advanceTimersByTime(0);
+      vi.advanceTimersByTime(1);
       await t.finishInProgressScheduledFunctions();
     }
   }
@@ -511,6 +511,8 @@ describe("Delays and config from the app", () => {
     await t.finishAllScheduledFunctions(vi.runAllTimers);
     expect((await t.query(api.worker.steeredStatus, {}))?.kind).toBe("idle");
 
+    // Start the debounce on a fresh millisecond after the previous commits.
+    vi.advanceTimersByTime(1);
     // This ping passes no config, so the 5s debounce still applies.
     await t.mutation(api.worker.enqueueSteered, { value: 2 });
     vi.advanceTimersByTime(1000);
@@ -555,13 +557,13 @@ describe("Delays and config from the app", () => {
   test("a negative idle timeoutMs runs again straight away", async () => {
     const t = createTest();
     await t.mutation(api.worker.enqueueSteered, { value: 1 });
-    vi.advanceTimersByTime(0);
+    vi.advanceTimersByTime(1);
     await t.finishInProgressScheduledFunctions();
     expect(await t.query(api.worker.remaining, {})).toBe(0);
 
     // One idle reply says the next run was due 50ms ago.
     steer = { timeoutMs: -50 };
-    vi.advanceTimersByTime(0);
+    vi.advanceTimersByTime(1);
     await t.finishInProgressScheduledFunctions();
 
     // The loop is still alive: with no timeout it goes idle on its next run,

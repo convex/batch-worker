@@ -227,10 +227,11 @@ describe("worker component", () => {
     });
     vi.advanceTimersByTime(60_000);
 
-    await run(t, async (ctx) => {
+    const resumedAt = await run(t, async (ctx) => {
       const w = await getWorker(ctx, "");
       assert(w);
       await continueRunning(ctx, w, 0);
+      return Date.now();
     });
 
     const worker = await run(t, (ctx) => getWorker(ctx, ""));
@@ -238,7 +239,7 @@ describe("worker component", () => {
     const state = await run(t, async (ctx) =>
       getOrCreateWorkerState(ctx, worker!),
     );
-    expect(state!.lastWorkTs).toBe(Date.now());
+    expect(state!.lastWorkTs).toBe(resumedAt);
   });
 
   test("ping is a no-op when the loop will run soon", async () => {
