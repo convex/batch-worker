@@ -79,6 +79,14 @@ const enqueueSleepItem = app.mutation({
   },
 });
 
+const sleeperStatus = app.query({
+  args: {},
+  handler: async (ctx) =>
+    ctx.runQuery(app.components.batchWorker.lib.status, {
+      name: SLEEP_WORKER,
+    }),
+});
+
 const STEER_WORKER = "steered";
 
 // What the steered worker's query and mutation hand back to the loop.
@@ -406,6 +414,7 @@ const { api, internal, createTest } = app.defineModules({
     letterBatches,
     getSleepBatch,
     enqueueSleepItem,
+    sleeperStatus,
     getSteeredBatch,
     processSteeredBatch,
     enqueueSteered,
@@ -669,20 +678,30 @@ describe("Monitor recovery for sleeping workers", () => {
     vi.useRealTimers();
   });
 
+  // With a frozen clock, convex-test places each immediate run 1 ms ahead, so
+  // step the clock to let the loop run its follow-up iterations.
+  async function settle(t: ReturnType<typeof createTest>) {
+    for (let i = 0; i < 5; i++) {
+      vi.advanceTimersByTime(1);
+      await t.finishInProgressScheduledFunctions();
+    }
+  }
+
+  // Process one item, then sleep on a 1-hour timeout. Leaves the clock 5 ms
+  // past the start, with the wake-up pending just under an hour out.
+  async function sleepForAnHour(t: ReturnType<typeof createTest>) {
+    sleepConfig = { throws: false, timeoutMs: HOUR };
+    await t.mutation(api.worker.enqueueSleepItem, { value: 1 });
+    await settle(t);
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
+    expect((await t.query(api.worker.sleeperStatus, {}))?.kind).toBe("idle");
+  }
+
   test("monitor restarts a worker whose wake-up run throws after a long sleep", async () => {
     const t = createTest();
-    sleepConfig = { throws: false, timeoutMs: HOUR };
+    await sleepForAnHour(t);
 
-    // Process an initial item, then cool down and go to sleep for 1 hour.
-    await t.mutation(api.worker.enqueueSleepItem, { value: 1 });
-    vi.advanceTimersByTime(0);
-    await t.finishInProgressScheduledFunctions();
-    // Second run sees no work, cooldownMs 0 -> sleeps for 1 hour.
-    vi.advanceTimersByTime(0);
-    await t.finishInProgressScheduledFunctions();
-    expect(await t.query(api.worker.remaining, {})).toBe(0);
-
-    // At 1 hour, make the wake-up run throw, and insert an item without a ping
+    // Make the wake-up run throw, and insert an item without a ping
     // (simulating a timed item becoming due at 1 hour).
     sleepConfig = { throws: true, timeoutMs: HOUR };
     await t.mutation(api.worker.enqueueSleepItem, {
@@ -690,8 +709,13 @@ describe("Monitor recovery for sleeping workers", () => {
       shouldPing: false,
     });
 
+    // The monitor left over from the run fires early, 60s into the sleep.
+    vi.advanceTimersByTime(2 * MIN);
+    await t.finishInProgressScheduledFunctions();
+    expect((await t.query(api.worker.sleeperStatus, {}))?.kind).toBe("idle");
+
     // Advance to the wake-up run at 1h: it throws.
-    vi.advanceTimersByTime(HOUR);
+    vi.advanceTimersByTime(HOUR - 2 * MIN);
     await t.finishInProgressScheduledFunctions();
     expect(await t.query(api.worker.remaining, {})).toBe(1);
 
@@ -700,31 +724,22 @@ describe("Monitor recovery for sleeping workers", () => {
     sleepConfig = { throws: false, timeoutMs: undefined };
     vi.advanceTimersByTime(MIN);
     await t.finishInProgressScheduledFunctions();
-    // Drain the restarted run.
-    vi.advanceTimersByTime(0);
-    await t.finishInProgressScheduledFunctions();
+    await settle(t);
     expect(await t.query(api.worker.remaining, {})).toBe(0);
   });
 
   test("monitor catches a crash promptly after a ping interrupts a long sleep", async () => {
     const t = createTest();
-    sleepConfig = { throws: false, timeoutMs: HOUR };
+    await sleepForAnHour(t);
 
-    await t.mutation(api.worker.enqueueSleepItem, { value: 1 });
-    vi.advanceTimersByTime(0);
-    await t.finishInProgressScheduledFunctions();
-    vi.advanceTimersByTime(0);
-    await t.finishInProgressScheduledFunctions();
-    expect(await t.query(api.worker.remaining, {})).toBe(0);
-
-    // 2 minutes into the 1-hour sleep (past the original 60s monitor), a ping
-    // wakes the worker, and that run throws.
+    // 2 minutes into the 1-hour sleep (past the original 60s monitor, which
+    // re-armed behind the wake-up), a ping wakes the worker, and that run
+    // throws.
     vi.advanceTimersByTime(2 * MIN);
     await t.finishInProgressScheduledFunctions();
     sleepConfig = { throws: true, timeoutMs: undefined };
     await t.mutation(api.worker.enqueueSleepItem, { value: 2 });
-    vi.advanceTimersByTime(0);
-    await t.finishInProgressScheduledFunctions();
+    await settle(t);
     expect(await t.query(api.worker.remaining, {})).toBe(1);
 
     // Clear the error: the monitor was pulled back from 1h+60s to 2m+60s, so
@@ -732,20 +747,13 @@ describe("Monitor recovery for sleeping workers", () => {
     sleepConfig = { throws: false, timeoutMs: undefined };
     vi.advanceTimersByTime(MIN);
     await t.finishInProgressScheduledFunctions();
-    vi.advanceTimersByTime(0);
-    await t.finishInProgressScheduledFunctions();
+    await settle(t);
     expect(await t.query(api.worker.remaining, {})).toBe(0);
   });
 
   test("a ping just before the wake-up keeps the worker monitored", async () => {
     const t = createTest();
-    sleepConfig = { throws: false, timeoutMs: HOUR };
-    await t.mutation(api.worker.enqueueSleepItem, { value: 1 });
-    vi.advanceTimersByTime(0);
-    await t.finishInProgressScheduledFunctions();
-    vi.advanceTimersByTime(0);
-    await t.finishInProgressScheduledFunctions();
-    expect(await t.query(api.worker.remaining, {})).toBe(0);
+    await sleepForAnHour(t);
 
     // 500ms before the 1h wake-up a ping arrives. The pending run is close
     // enough to keep, and the worker is marked running, so later pings no-op.
@@ -753,6 +761,7 @@ describe("Monitor recovery for sleeping workers", () => {
     await t.finishInProgressScheduledFunctions();
     sleepConfig = { throws: true, timeoutMs: undefined };
     await t.mutation(api.worker.enqueueSleepItem, { value: 2 });
+    expect((await t.query(api.worker.sleeperStatus, {}))?.kind).toBe("running");
     vi.advanceTimersByTime(500);
     await t.finishInProgressScheduledFunctions();
     expect(await t.query(api.worker.remaining, {})).toBe(1);
@@ -762,8 +771,7 @@ describe("Monitor recovery for sleeping workers", () => {
     sleepConfig = { throws: false, timeoutMs: undefined };
     vi.advanceTimersByTime(MIN);
     await t.finishInProgressScheduledFunctions();
-    vi.advanceTimersByTime(0);
-    await t.finishInProgressScheduledFunctions();
+    await settle(t);
     expect(await t.query(api.worker.remaining, {})).toBe(0);
   });
 });

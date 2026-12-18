@@ -341,6 +341,10 @@ describe("worker component", () => {
     expect(newRun?.scheduledTime).toBe(Date.now() + config.debounceMs);
     // The cooldown window follows the run to its new, earlier time.
     expect(after.lastWorkTs).toBe(Date.now() + config.debounceMs);
+    // The monitor moves in with it rather than trailing the canceled run.
+    expect(after.monitorRunAtMs).toBe(
+      Date.now() + config.debounceMs + MONITOR_LAG_MS,
+    );
 
     // The same debounce again is no longer a decrease, so it no-ops.
     await t.mutation(api.lib.ping, pingArgs({ config }));
