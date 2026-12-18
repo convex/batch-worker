@@ -524,6 +524,39 @@ describe("Delays and config from the app", () => {
     expect(await t.query(api.worker.remaining, {})).toBe(0);
   });
 
+  test("a ping with a shorter debounce pulls the pending run earlier", async () => {
+    const t = createTest();
+    await t.mutation(api.worker.enqueueSteered, { value: 1, debounceMs: 5000 });
+    vi.advanceTimersByTime(1000);
+    await t.finishInProgressScheduledFunctions();
+    expect((await t.query(api.worker.steeredStatus, {}))?.kind).toBe("running");
+    expect(await t.query(api.worker.remaining, {})).toBe(1);
+
+    // 1s into the 5s debounce, a ping asks for 1s: run at 2s, not 5s.
+    await t.mutation(api.worker.enqueueSteered, { value: 2, debounceMs: 1000 });
+    vi.advanceTimersByTime(900);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(2);
+
+    vi.advanceTimersByTime(200);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
+  });
+
+  test("a ping with a longer debounce doesn't push the pending run later", async () => {
+    const t = createTest();
+    await t.mutation(api.worker.enqueueSteered, { value: 1, debounceMs: 1000 });
+    vi.advanceTimersByTime(500);
+    await t.mutation(api.worker.enqueueSteered, { value: 2, debounceMs: 5000 });
+    vi.advanceTimersByTime(400);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(2);
+
+    vi.advanceTimersByTime(200);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
+  });
+
   test("a negative debounceMs in the ping config counts as 0", async () => {
     const t = createTest();
     await t.mutation(api.worker.enqueueSteered, { value: 1, debounceMs: -5 });

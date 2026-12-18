@@ -300,6 +300,101 @@ describe("worker component", () => {
     expect(stateAfter!.runnerId).toBe(before!.runnerId);
   });
 
+  test("ping with a lower debounceMs reschedules a running worker's pending run", async () => {
+    const t = convexTest(schema, modules);
+    await t.mutation(
+      api.lib.ping,
+      pingArgs({ config: { debounceMs: 20 * RUNNING_THRESHOLD_MS } }),
+    );
+    const before = await run(t, async (ctx) =>
+      getOrCreateWorkerState(ctx, (await getWorker(ctx, ""))!),
+    );
+    expect(before!.lastWorkTs).toBe(Date.now() + 20 * RUNNING_THRESHOLD_MS);
+    vi.advanceTimersByTime(RUNNING_THRESHOLD_MS);
+
+    const config = { debounceMs: 2 * RUNNING_THRESHOLD_MS };
+    await t.mutation(api.lib.ping, pingArgs({ config }));
+
+    const { worker, after, oldRun, newRun } = await run(t, async (ctx) => {
+      const worker = (await getWorker(ctx, ""))!;
+      const after = await getOrCreateWorkerState(ctx, worker);
+      return {
+        worker,
+        after,
+        oldRun: await ctx.db.system.get(
+          "_scheduled_functions",
+          before!.runnerId!,
+        ),
+        newRun: await ctx.db.system.get(
+          "_scheduled_functions",
+          after.runnerId!,
+        ),
+      };
+    });
+    expect(worker.status.kind).toBe("running");
+    expect(worker.config.debounceMs).toBe(config.debounceMs);
+    expect(after.runnerId).not.toBe(before!.runnerId);
+    expect(after.generation > before!.generation).toBe(true);
+    expect(oldRun?.state.kind).toBe("canceled");
+    expect(newRun?.state.kind).toBe("pending");
+    expect(newRun?.scheduledTime).toBe(Date.now() + config.debounceMs);
+    // The cooldown window follows the run to its new, earlier time.
+    expect(after.lastWorkTs).toBe(Date.now() + config.debounceMs);
+
+    // The same debounce again is no longer a decrease, so it no-ops.
+    await t.mutation(api.lib.ping, pingArgs({ config }));
+    const again = await run(t, async (ctx) =>
+      getOrCreateWorkerState(ctx, (await getWorker(ctx, ""))!),
+    );
+    expect(again!.runnerId).toBe(after.runnerId);
+  });
+
+  test("ping with a lower debounceMs keeps a run that is already sooner", async () => {
+    const t = convexTest(schema, modules);
+    await t.mutation(
+      api.lib.ping,
+      pingArgs({ config: { debounceMs: 20 * RUNNING_THRESHOLD_MS } }),
+    );
+    const before = await run(t, async (ctx) =>
+      getOrCreateWorkerState(ctx, (await getWorker(ctx, ""))!),
+    );
+    // 2s before the pending run, a 5s debounce would only delay it.
+    vi.advanceTimersByTime(18 * RUNNING_THRESHOLD_MS);
+
+    await t.mutation(
+      api.lib.ping,
+      pingArgs({ config: { debounceMs: 5 * RUNNING_THRESHOLD_MS } }),
+    );
+
+    const after = await run(t, async (ctx) =>
+      getOrCreateWorkerState(ctx, (await getWorker(ctx, ""))!),
+    );
+    expect(after!.runnerId).toBe(before!.runnerId);
+    expect(after!.generation).toBe(before!.generation);
+  });
+
+  test("kick during a debounce clamps lastWorkTs to the new run", async () => {
+    const t = convexTest(schema, modules);
+    await t.mutation(
+      api.lib.ping,
+      pingArgs({ config: { debounceMs: 20 * RUNNING_THRESHOLD_MS } }),
+    );
+    const before = await run(t, async (ctx) =>
+      getOrCreateWorkerState(ctx, (await getWorker(ctx, ""))!),
+    );
+    expect(before!.lastWorkTs).toBe(Date.now() + 20 * RUNNING_THRESHOLD_MS);
+    vi.advanceTimersByTime(RUNNING_THRESHOLD_MS);
+
+    await t.mutation(api.lib.kick, { name: "" });
+
+    // Left in the future, lastWorkTs would keep the loop polling an empty
+    // queue until the old debounce time plus the cooldown.
+    const after = await run(t, async (ctx) =>
+      getOrCreateWorkerState(ctx, (await getWorker(ctx, ""))!),
+    );
+    expect(after!.lastWorkTs).toBe(Date.now());
+  });
+
   test("monitor restarts a dead loop and keeps watching", async () => {
     const t = convexTest(schema, modules);
     await t.mutation(api.lib.ping, pingArgs());

@@ -53,9 +53,8 @@ export async function ping(
 ): Promise<void> {
   const worker = await getWorker(ctx, args.name);
 
-  const delayMs =
-    nonNegative(args.config?.debounceMs) ?? DEFAULT_CONFIG.debounceMs;
   if (!worker) {
+    const delayMs = debounceOf(args.config);
     const stateId = await ctx.db.insert("workerState", {
       generation: 0n,
       lastWorkTs: 0,
@@ -73,9 +72,7 @@ export async function ping(
     return;
   }
 
-  const debounceDecreased =
-    args.config?.debounceMs !== undefined &&
-    delayMs < (worker.config.debounceMs ?? 0);
+  const previousDelayMs = debounceOf(worker.config);
   if (
     args.workQuery !== worker.workQuery ||
     args.workerMutation !== worker.workerMutation ||
@@ -90,6 +87,10 @@ export async function ping(
     }
     await ctx.db.replace("workers", worker._id, worker);
   }
+  // Read after the replace: a ping without config keeps the stored debounce.
+  const delayMs = debounceOf(worker.config);
+  // A shorter debounce may pull a pending run earlier, even while running.
+  const debounceDecreased = delayMs < previousDelayMs;
   if (
     worker.status.kind === "stopped" ||
     (worker.status.kind === "running" && !debounceDecreased)
@@ -98,6 +99,11 @@ export async function ping(
     return;
   }
   await wake(ctx, worker, { delayMs });
+}
+
+/** How long a ping waits before the first batch, for the given config. */
+function debounceOf(config: Partial<Config> | undefined): number {
+  return nonNegative(config?.debounceMs) ?? DEFAULT_CONFIG.debounceMs;
 }
 
 /**
