@@ -101,7 +101,8 @@ export async function ping<
     name: args.name,
     workQuery,
     workerMutation,
-    config: args.config ?? {},
+    // Omitted, not `{}`: a ping without config keeps the stored one.
+    ...(args.config !== undefined ? { config: args.config } : {}),
   });
 }
 
