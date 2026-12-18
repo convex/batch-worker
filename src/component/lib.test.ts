@@ -138,6 +138,26 @@ describe("worker component", () => {
     expect(state!.generation).toBe(3n);
   });
 
+  test("start waits out the stored debounce", async () => {
+    const t = convexTest(schema, modules);
+    const debounceMs = 20 * RUNNING_THRESHOLD_MS;
+    await t.mutation(api.lib.ping, pingArgs({ config: { debounceMs } }));
+    await t.mutation(api.lib.stop, { name: "" });
+    vi.advanceTimersByTime(RUNNING_THRESHOLD_MS);
+
+    await t.mutation(api.lib.start, { name: "" });
+
+    const loopRun = await run(t, async (ctx) => {
+      const state = await getOrCreateWorkerState(
+        ctx,
+        (await getWorker(ctx, ""))!,
+      );
+      return ctx.db.system.get("_scheduled_functions", state.runnerId!);
+    });
+    expect(loopRun?.state.kind).toBe("pending");
+    expect(loopRun?.scheduledTime).toBe(Date.now() + debounceMs);
+  });
+
   test("start is a no-op for an unknown worker", async () => {
     const t = convexTest(schema, modules);
     await t.mutation(api.lib.start, { name: "ghost" });

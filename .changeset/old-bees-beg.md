@@ -3,5 +3,5 @@
 ---
 
 Allow decreasing debounceMs and having the loop live-restart. Also fixes a bug
-where kicking after a long debounceMs delay coudl lead to excessive idle
+where kicking after a long debounceMs delay could lead to excessive idle
 looping. (#49)
