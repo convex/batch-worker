@@ -524,6 +524,81 @@ describe("Delays and config from the app", () => {
     expect(await t.query(api.worker.remaining, {})).toBe(0);
   });
 
+  test("a ping with a shorter debounce pulls the pending run earlier", async () => {
+    const t = createTest();
+    await t.mutation(api.worker.enqueueSteered, { value: 1, debounceMs: 5000 });
+    vi.advanceTimersByTime(1000);
+    await t.finishInProgressScheduledFunctions();
+    expect((await t.query(api.worker.steeredStatus, {}))?.kind).toBe("running");
+    expect(await t.query(api.worker.remaining, {})).toBe(1);
+
+    // 1s into the 5s debounce, a ping asks for 3s: run 3s after the first
+    // ping, not 3s after this one and not at 5s.
+    await t.mutation(api.worker.enqueueSteered, { value: 2, debounceMs: 3000 });
+    vi.advanceTimersByTime(1900);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(2);
+
+    vi.advanceTimersByTime(200);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
+  });
+
+  test("a shorter debounce that the work has already waited out runs right away", async () => {
+    const t = createTest();
+    const MINUTE = 60_000;
+    await t.mutation(api.worker.enqueueSteered, {
+      value: 1,
+      debounceMs: 30 * MINUTE,
+    });
+    vi.advanceTimersByTime(25 * MINUTE);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(1);
+
+    // 25 minutes in, the debounce drops to 7: don't wait the last 5.
+    await t.mutation(api.worker.enqueueSteered, {
+      value: 2,
+      debounceMs: 7 * MINUTE,
+    });
+    await settle(t);
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
+  });
+
+  test("a ping with a longer debounce doesn't push the pending run later", async () => {
+    const t = createTest();
+    await t.mutation(api.worker.enqueueSteered, { value: 1, debounceMs: 1000 });
+    vi.advanceTimersByTime(500);
+    await t.mutation(api.worker.enqueueSteered, { value: 2, debounceMs: 5000 });
+    vi.advanceTimersByTime(400);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(2);
+
+    vi.advanceTimersByTime(200);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
+  });
+
+  test("a ping with a shorter debounce cuts short a debounce the worker mutation returned", async () => {
+    const t = createTest();
+    steer = { debounceMs: 30000 };
+    await t.mutation(api.worker.enqueueSteered, { value: 1, debounceMs: 5000 });
+    vi.advanceTimersByTime(5001);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
+
+    // The same debounce again leaves the 30s wait alone.
+    await t.mutation(api.worker.enqueueSteered, { value: 2, debounceMs: 5000 });
+    vi.advanceTimersByTime(1000);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(1);
+
+    // A lower one reschedules the run for its own delay.
+    await t.mutation(api.worker.enqueueSteered, { value: 3, debounceMs: 1000 });
+    vi.advanceTimersByTime(1001);
+    await t.finishInProgressScheduledFunctions();
+    expect(await t.query(api.worker.remaining, {})).toBe(0);
+  });
+
   test("a negative debounceMs in the ping config counts as 0", async () => {
     const t = createTest();
     await t.mutation(api.worker.enqueueSteered, { value: 1, debounceMs: -5 });

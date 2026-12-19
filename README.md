@@ -182,7 +182,8 @@ Your worker mutation may return `{ debounceMs }` to throttle the loop:
 
 ```ts
 return {
-  // Don't run again — and ignore pings — for at least this long (debounce).
+  // Don't run again for at least this long (debounce). Pings are ignored
+  // meanwhile, unless one lowers `config.debounceMs`.
   debounceMs: 30_000,
 };
 ```
@@ -233,7 +234,7 @@ await ping(ctx, components.batchWorker, {
   workQuery: internal.example.getBatch,
   workerMutation: internal.example.processBatch,
   config: {
-    // wait before the first batch so a burst accumulates
+    // wait at most this long before the first batch so a burst accumulates
     debounceMs: 100,
   },
 });
@@ -471,7 +472,11 @@ await ctx.runMutation(components.batchWorker.lib.start, { name: "events" });
   also wakes a loop that's sleeping on an idle `timeoutMs`. A ping is a no-op
   when it's already running, the next run is imminent (within ~1s), during a
   `debounceMs` window (the work gets picked up when the debounce elapses), or
-  when the worker is stopped.
+  when the worker is stopped. The exception is a ping that lowers
+  `config.debounceMs`. The debounce is the longest a woken worker sleeps, not a
+  guaranteed wait, so the pending run moves up to the shorter debounce after the
+  wake (right away if that has passed). It also cuts short a debounce your
+  worker mutation returned, counting from that ping.
 - **`start`** resumes a `stopped` worker. Ping will not resume when `stopped`.
 
 ### Testing with `convex-test`
