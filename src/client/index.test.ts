@@ -35,17 +35,23 @@ const WORKER = "items";
 const CURSOR_WORKER = "marks";
 const LETTER_WORKER = "letters";
 
-const STEER_WORKER = "steered";
+// ── A worker whose delays each test sets ───────────────────────────────────
 
-// What the steered worker's query and mutation hand back to the loop.
-let steer: {
+const DELAY_WORKER = "delays";
+
+// What the delay worker's work query returns when there is no work. Tests
+// assign this to choose the idle timeout, cooldown and poll interval.
+let idleQueryReturns: {
   timeoutMs?: number;
-  debounceMs?: number;
   cooldownMs?: number;
   pollIntervalMs?: number;
 } = {};
 
-const getSteeredBatch = app.internalQuery({
+// What the delay worker's worker mutation returns after each batch. Tests
+// assign this to have the worker ask for a debounce.
+let workerMutationReturns: { debounceMs?: number } = {};
+
+const getBatchWithDelays = app.internalQuery({
   args: vBatchQueryArgs,
   returns: vBatchResult(v.object({ ids: v.array(v.id("items")) })),
   handler: async (ctx) => {
@@ -53,12 +59,12 @@ const getSteeredBatch = app.internalQuery({
     if (items.length === 0) {
       return {
         kind: "idle" as const,
-        cooldownMs: steer.cooldownMs ?? 0,
-        ...(steer.pollIntervalMs !== undefined
-          ? { pollIntervalMs: steer.pollIntervalMs }
+        cooldownMs: idleQueryReturns.cooldownMs ?? 0,
+        ...(idleQueryReturns.pollIntervalMs !== undefined
+          ? { pollIntervalMs: idleQueryReturns.pollIntervalMs }
           : {}),
-        ...(steer.timeoutMs !== undefined
-          ? { timeoutMs: steer.timeoutMs }
+        ...(idleQueryReturns.timeoutMs !== undefined
+          ? { timeoutMs: idleQueryReturns.timeoutMs }
           : {}),
       };
     }
@@ -69,36 +75,38 @@ const getSteeredBatch = app.internalQuery({
   },
 });
 
-const processSteeredBatch = app.internalMutation({
+const processBatchWithDelays = app.internalMutation({
   args: { ids: v.array(v.id("items")) },
   handler: async (ctx, { ids }) => {
     for (const id of ids) {
       await ctx.db.delete("items", id);
     }
-    return steer.debounceMs !== undefined
-      ? { debounceMs: steer.debounceMs }
+    return workerMutationReturns.debounceMs !== undefined
+      ? { debounceMs: workerMutationReturns.debounceMs }
       : null;
   },
 });
 
-const enqueueSteered = app.mutation({
+// Inserts an item and pings the delay worker. `debounceMs`, when given, is the
+// ping's `config.debounceMs`.
+const enqueueAndPing = app.mutation({
   args: { value: v.number(), debounceMs: v.optional(v.number()) },
   handler: async (ctx, { value, debounceMs }): Promise<void> => {
     await ctx.db.insert("items", { value });
     await ping(ctx, app.components.batchWorker, {
-      name: STEER_WORKER,
+      name: DELAY_WORKER,
       ...(debounceMs !== undefined ? { config: { debounceMs } } : {}),
-      workQuery: internal.worker.getSteeredBatch,
-      workerMutation: internal.worker.processSteeredBatch,
+      workQuery: internal.worker.getBatchWithDelays,
+      workerMutation: internal.worker.processBatchWithDelays,
     });
   },
 });
 
-const steeredStatus = app.query({
+const delayStatus = app.query({
   args: {},
   handler: async (ctx) =>
     ctx.runQuery(app.components.batchWorker.lib.status, {
-      name: STEER_WORKER,
+      name: DELAY_WORKER,
     }),
 });
 
@@ -360,10 +368,10 @@ const { api, internal, createTest } = app.defineModules({
     enqueueLetter,
     letterCursor,
     letterBatches,
-    getSteeredBatch,
-    processSteeredBatch,
-    enqueueSteered,
-    steeredStatus,
+    getBatchWithDelays,
+    processBatchWithDelays,
+    enqueueAndPing,
+    delayStatus,
   },
 });
 
@@ -486,10 +494,15 @@ describe("Cursor", () => {
   });
 });
 
+// These tests drive the delay worker. `enqueueAndPing` inserts an item and
+// pings it, passing `debounceMs` as the ping's `config.debounceMs`. Assigning
+// `idleQueryReturns` or `workerMutationReturns` changes what its work query
+// (when out of work) and its worker mutation return to the loop from then on.
 describe("Delays and config from the app", () => {
   beforeEach(() => {
     vi.useFakeTimers();
-    steer = {};
+    idleQueryReturns = {};
+    workerMutationReturns = {};
     vi.spyOn(console, "error").mockImplementation(() => {});
   });
   afterEach(() => {
@@ -507,14 +520,14 @@ describe("Delays and config from the app", () => {
 
   test("a ping without config keeps the stored debounce", async () => {
     const t = createTest();
-    await t.mutation(api.worker.enqueueSteered, { value: 1, debounceMs: 5000 });
+    await t.mutation(api.worker.enqueueAndPing, { value: 1, debounceMs: 5000 });
     await t.finishAllScheduledFunctions(vi.runAllTimers);
-    expect((await t.query(api.worker.steeredStatus, {}))?.kind).toBe("idle");
+    expect((await t.query(api.worker.delayStatus, {}))?.kind).toBe("idle");
 
     // Start the debounce on a fresh millisecond after the previous commits.
     vi.advanceTimersByTime(1);
     // This ping passes no config, so the 5s debounce still applies.
-    await t.mutation(api.worker.enqueueSteered, { value: 2 });
+    await t.mutation(api.worker.enqueueAndPing, { value: 2 });
     vi.advanceTimersByTime(1000);
     await t.finishInProgressScheduledFunctions();
     expect(await t.query(api.worker.remaining, {})).toBe(1);
@@ -526,15 +539,15 @@ describe("Delays and config from the app", () => {
 
   test("a ping with a shorter debounce pulls the pending run earlier", async () => {
     const t = createTest();
-    await t.mutation(api.worker.enqueueSteered, { value: 1, debounceMs: 5000 });
+    await t.mutation(api.worker.enqueueAndPing, { value: 1, debounceMs: 5000 });
     vi.advanceTimersByTime(1000);
     await t.finishInProgressScheduledFunctions();
-    expect((await t.query(api.worker.steeredStatus, {}))?.kind).toBe("running");
+    expect((await t.query(api.worker.delayStatus, {}))?.kind).toBe("running");
     expect(await t.query(api.worker.remaining, {})).toBe(1);
 
     // 1s into the 5s debounce, a ping asks for 3s: run 3s after the first
     // ping, not 3s after this one and not at 5s.
-    await t.mutation(api.worker.enqueueSteered, { value: 2, debounceMs: 3000 });
+    await t.mutation(api.worker.enqueueAndPing, { value: 2, debounceMs: 3000 });
     vi.advanceTimersByTime(1900);
     await t.finishInProgressScheduledFunctions();
     expect(await t.query(api.worker.remaining, {})).toBe(2);
@@ -547,7 +560,7 @@ describe("Delays and config from the app", () => {
   test("a shorter debounce that the work has already waited out runs right away", async () => {
     const t = createTest();
     const MINUTE = 60_000;
-    await t.mutation(api.worker.enqueueSteered, {
+    await t.mutation(api.worker.enqueueAndPing, {
       value: 1,
       debounceMs: 30 * MINUTE,
     });
@@ -556,7 +569,7 @@ describe("Delays and config from the app", () => {
     expect(await t.query(api.worker.remaining, {})).toBe(1);
 
     // 25 minutes in, the debounce drops to 7: don't wait the last 5.
-    await t.mutation(api.worker.enqueueSteered, {
+    await t.mutation(api.worker.enqueueAndPing, {
       value: 2,
       debounceMs: 7 * MINUTE,
     });
@@ -566,9 +579,9 @@ describe("Delays and config from the app", () => {
 
   test("a ping with a longer debounce doesn't push the pending run later", async () => {
     const t = createTest();
-    await t.mutation(api.worker.enqueueSteered, { value: 1, debounceMs: 1000 });
+    await t.mutation(api.worker.enqueueAndPing, { value: 1, debounceMs: 1000 });
     vi.advanceTimersByTime(500);
-    await t.mutation(api.worker.enqueueSteered, { value: 2, debounceMs: 5000 });
+    await t.mutation(api.worker.enqueueAndPing, { value: 2, debounceMs: 5000 });
     vi.advanceTimersByTime(400);
     await t.finishInProgressScheduledFunctions();
     expect(await t.query(api.worker.remaining, {})).toBe(2);
@@ -580,20 +593,20 @@ describe("Delays and config from the app", () => {
 
   test("a ping with a shorter debounce cuts short a debounce the worker mutation returned", async () => {
     const t = createTest();
-    steer = { debounceMs: 30000 };
-    await t.mutation(api.worker.enqueueSteered, { value: 1, debounceMs: 5000 });
+    workerMutationReturns = { debounceMs: 30000 };
+    await t.mutation(api.worker.enqueueAndPing, { value: 1, debounceMs: 5000 });
     vi.advanceTimersByTime(5001);
     await t.finishInProgressScheduledFunctions();
     expect(await t.query(api.worker.remaining, {})).toBe(0);
 
     // The same debounce again leaves the 30s wait alone.
-    await t.mutation(api.worker.enqueueSteered, { value: 2, debounceMs: 5000 });
+    await t.mutation(api.worker.enqueueAndPing, { value: 2, debounceMs: 5000 });
     vi.advanceTimersByTime(1000);
     await t.finishInProgressScheduledFunctions();
     expect(await t.query(api.worker.remaining, {})).toBe(1);
 
     // A lower one reschedules the run for its own delay.
-    await t.mutation(api.worker.enqueueSteered, { value: 3, debounceMs: 1000 });
+    await t.mutation(api.worker.enqueueAndPing, { value: 3, debounceMs: 1000 });
     vi.advanceTimersByTime(1001);
     await t.finishInProgressScheduledFunctions();
     expect(await t.query(api.worker.remaining, {})).toBe(0);
@@ -601,50 +614,50 @@ describe("Delays and config from the app", () => {
 
   test("a negative debounceMs in the ping config counts as 0", async () => {
     const t = createTest();
-    await t.mutation(api.worker.enqueueSteered, { value: 1, debounceMs: -5 });
+    await t.mutation(api.worker.enqueueAndPing, { value: 1, debounceMs: -5 });
     await settle(t);
     expect(await t.query(api.worker.remaining, {})).toBe(0);
   });
 
   test("a negative debounceMs from the worker mutation still commits the batch", async () => {
     const t = createTest();
-    steer = { debounceMs: -5 };
-    await t.mutation(api.worker.enqueueSteered, { value: 1 });
+    workerMutationReturns = { debounceMs: -5 };
+    await t.mutation(api.worker.enqueueAndPing, { value: 1 });
     await settle(t);
     expect(await t.query(api.worker.remaining, {})).toBe(0);
   });
 
   test("a negative pollIntervalMs keeps polling through the cooldown", async () => {
     const t = createTest();
-    steer = { cooldownMs: 1000, pollIntervalMs: -5 };
-    await t.mutation(api.worker.enqueueSteered, { value: 1 });
+    idleQueryReturns = { cooldownMs: 1000, pollIntervalMs: -5 };
+    await t.mutation(api.worker.enqueueAndPing, { value: 1 });
     // The batch runs, then the loop polls inside the cooldown.
     await settle(t);
     expect(await t.query(api.worker.remaining, {})).toBe(0);
 
     // The loop is still alive: with no cooldown it goes idle on its next run,
     // without waiting a minute for the monitor to restart it.
-    steer = {};
+    idleQueryReturns = {};
     await settle(t);
-    expect((await t.query(api.worker.steeredStatus, {}))?.kind).toBe("idle");
+    expect((await t.query(api.worker.delayStatus, {}))?.kind).toBe("idle");
   });
 
   test("a negative idle timeoutMs runs again straight away", async () => {
     const t = createTest();
-    await t.mutation(api.worker.enqueueSteered, { value: 1 });
+    await t.mutation(api.worker.enqueueAndPing, { value: 1 });
     vi.advanceTimersByTime(1);
     await t.finishInProgressScheduledFunctions();
     expect(await t.query(api.worker.remaining, {})).toBe(0);
 
     // One idle reply says the next run was due 50ms ago.
-    steer = { timeoutMs: -50 };
+    idleQueryReturns = { timeoutMs: -50 };
     vi.advanceTimersByTime(1);
     await t.finishInProgressScheduledFunctions();
 
     // The loop is still alive: with no timeout it goes idle on its next run,
     // without waiting a minute for the monitor to restart it.
-    steer = {};
+    idleQueryReturns = {};
     await settle(t);
-    expect((await t.query(api.worker.steeredStatus, {}))?.kind).toBe("idle");
+    expect((await t.query(api.worker.delayStatus, {}))?.kind).toBe("idle");
   });
 });
