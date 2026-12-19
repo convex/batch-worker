@@ -458,13 +458,16 @@ describe("worker component", () => {
       assert(w);
       await scheduleWaiting(ctx, w, 10 * RUNNING_THRESHOLD_MS);
     });
+    const sleepUntil = Date.now() + 10 * RUNNING_THRESHOLD_MS;
     const ping = (debounceMs: number) =>
       t.mutation(api.lib.ping, pingArgs({ config: { debounceMs } }));
-    // The 10s sleep is sooner than a 20s debounce, so the ping keeps it.
+    // 1s into the sleep, 9s are left: sooner than a 20s debounce, so the ping
+    // keeps the run.
+    vi.advanceTimersByTime(RUNNING_THRESHOLD_MS);
     const waitStart = Date.now();
     await ping(20 * RUNNING_THRESHOLD_MS);
     const kept = await stateAndRun(t);
-    expect(kept.loop.scheduledTime).toBe(waitStart + 10 * RUNNING_THRESHOLD_MS);
+    expect(kept.loop.scheduledTime).toBe(sleepUntil);
     expect(kept.state.waitStartMs).toBe(waitStart);
 
     // 3s later a 2s debounce has already passed since that ping.
