@@ -27,6 +27,10 @@ export default defineSchema({
     generation: v.int64(),
     // When the loop last saw work or entered the running state.
     lastWorkTs: v.number(),
+    // When the pending run's wait began, if a ping or start began it. A ping
+    // that lowers `debounceMs` counts the shorter debounce from here. Unset
+    // for runs the loop scheduled itself.
+    waitStartMs: v.optional(v.number()),
     // The currently-scheduled loop invocation, checked by the monitor and
     // canceled when a ping interrupts a wait.
     runnerId: v.optional(v.id("_scheduled_functions")),

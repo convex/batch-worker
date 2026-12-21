@@ -85,7 +85,7 @@ export const loop = internalMutation({
       // far the work actually got.
       const cursor = ret?.cursor !== undefined ? ret.cursor : result.cursor;
       await continueRunning(ctx, worker, debounceMs, {
-        lastWorkTs: now,
+        bumpWorkTs: true,
         cursor,
       });
       return;

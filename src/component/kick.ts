@@ -54,6 +54,7 @@ export async function ping(
   const worker = await getWorker(ctx, args.name);
 
   if (!worker) {
+    const delayMs = debounceOf(args.config);
     const stateId = await ctx.db.insert("workerState", {
       generation: 0n,
       lastWorkTs: 0,
@@ -66,13 +67,16 @@ export async function ping(
       status: { kind: "running" },
       stateId,
     });
-    const delayMs =
-      nonNegative(args.config?.debounceMs) ?? DEFAULT_CONFIG.debounceMs;
     const worker = (await ctx.db.get("workers", workerId))!;
-    await scheduleLoopRun(ctx, worker, { delayMs });
+    await scheduleLoopRun(ctx, worker, {
+      delayMs,
+      bumpWorkTs: true,
+      waitStartMs: Date.now(),
+    });
     return;
   }
 
+  const previousDelayMs = debounceOf(worker.config);
   if (
     args.workQuery !== worker.workQuery ||
     args.workerMutation !== worker.workerMutation ||
@@ -87,11 +91,24 @@ export async function ping(
     }
     await ctx.db.replace("workers", worker._id, worker);
   }
-  if (worker.status.kind !== "idle") {
+  // Read after the replace: a ping without config keeps the stored debounce.
+  const delayMs = debounceOf(worker.config);
+  // The debounce is the longest a woken worker sleeps, so a shorter one may
+  // pull a pending run earlier, even while running.
+  const debounceDecreased = delayMs < previousDelayMs;
+  if (
+    worker.status.kind === "stopped" ||
+    (worker.status.kind === "running" && !debounceDecreased)
+  ) {
     ctx.log.debug(`[ping] "${worker.name}" ${worker.status.kind} — no-op`);
     return;
   }
-  await wake(ctx, worker);
+  await wake(ctx, worker, { delayMs });
+}
+
+/** How long a ping waits before the first batch, for the given config. */
+function debounceOf(config: Partial<Config> | undefined): number {
+  return nonNegative(config?.debounceMs) ?? DEFAULT_CONFIG.debounceMs;
 }
 
 /**
@@ -106,7 +123,7 @@ export async function start(ctx: MutationCtx, name: string): Promise<void> {
     ctx.log.debug(`[start] "${worker.name}" ${status.kind} — no-op`);
     return;
   }
-  await wake(ctx, worker);
+  await wake(ctx, worker, { delayMs: debounceOf(worker.config) });
 }
 
 /**
@@ -150,25 +167,33 @@ export async function stop(ctx: MutationCtx, name: string): Promise<void> {
 
 /**
  * Wake a worker on ping/start: mark it running and make sure a loop run is
- * scheduled within the debounce window. If one already is, keep it (canceling
- * would only delay work); otherwise cancel and reschedule for `now +
- * debounceMs`.
+ * scheduled no later than `delayMs` after its wait began. If one already is,
+ * keep it (canceling would only delay work); otherwise cancel and reschedule.
+ *
+ * The wait begins now, unless a running worker already recorded when an
+ * earlier wake began it. A ping that lowers the debounce then counts the
+ * shorter one from that start, and runs now if it has already passed.
  */
-async function wake(ctx: MutationCtx, worker: Doc<"workers">): Promise<void> {
+async function wake(
+  ctx: MutationCtx,
+  worker: Doc<"workers">,
+  { delayMs }: { delayMs: number },
+): Promise<void> {
   const state = await getOrCreateWorkerState(ctx, worker);
   const now = Date.now();
   const loop =
     state.runnerId &&
     (await ctx.db.system.get("_scheduled_functions", state.runnerId));
-  // Possibly wait for a debounce window before running
-  const delayMs =
-    nonNegative(worker.config.debounceMs) ?? DEFAULT_CONFIG.debounceMs;
+  // Runs the loop scheduled itself record no start, so those count from now.
+  const waitStartMs =
+    (worker.status.kind === "running" ? state.waitStartMs : undefined) ?? now;
+  const targetTime = Math.max(now, waitStartMs + delayMs);
   await ctx.db.patch("workers", worker._id, { status: { kind: "running" } });
-  // Rescheduling would run at `now + delayMs`; if the pending run is already
-  // sooner than that (or imminent), canceling it would only delay work.
+  // Rescheduling would run at `targetTime`; if the pending run is already that
+  // soon (or imminent), canceling it would only delay work.
   if (
     loop?.state.kind === "pending" &&
-    loop.scheduledTime < now + Math.max(delayMs, RUNNING_THRESHOLD_MS)
+    loop.scheduledTime <= Math.max(targetTime, now + RUNNING_THRESHOLD_MS)
   ) {
     ctx.log.debug(
       `[wake] "${worker.name}" already scheduled to run sooner — keeping it`,
@@ -176,12 +201,17 @@ async function wake(ctx: MutationCtx, worker: Doc<"workers">): Promise<void> {
     // The kept run gets a fresh cooldown window too.
     await ctx.db.patch("workerState", state._id, {
       lastWorkTs: Math.max(state.lastWorkTs, loop.scheduledTime),
+      waitStartMs,
     });
     return;
   }
   ctx.log.debug(`[wake] "${worker.name}" interrupting wait`);
   if (loop) await cancelIfPending(ctx, loop._id);
-  await scheduleLoopRun(ctx, worker, { delayMs, lastWorkTs: now + delayMs });
+  await scheduleLoopRun(ctx, worker, {
+    delayMs: targetTime - now,
+    bumpWorkTs: true,
+    waitStartMs,
+  });
 }
 
 // ── Scheduling the loop ────────────────────────────────────────────────────
@@ -191,18 +221,16 @@ export async function continueRunning(
   ctx: MutationCtx,
   worker: Doc<"workers">,
   delayMs: number,
-  opts?: { lastWorkTs?: number | undefined; cursor?: Value | undefined },
+  opts?: { bumpWorkTs?: true; cursor?: Value | undefined },
 ): Promise<void> {
-  let lastWorkTs = opts?.lastWorkTs;
   if (worker.status.kind !== "running") {
     await ctx.db.patch("workers", worker._id, { status: { kind: "running" } });
     // Entering running starts a fresh cooldown window.
-    lastWorkTs = Math.max(lastWorkTs ?? 0, Date.now() + delayMs);
+    opts = { ...opts, bumpWorkTs: true };
   }
   await scheduleLoopRun(ctx, worker, {
+    ...opts,
     delayMs,
-    lastWorkTs,
-    cursor: opts?.cursor,
   });
 }
 
@@ -214,12 +242,8 @@ export async function scheduleWaiting(
   ctx: MutationCtx,
   worker: Doc<"workers">,
   timeoutMs: number,
-  lastWorkTs?: number,
 ): Promise<void> {
-  await scheduleLoopRun(ctx, worker, {
-    delayMs: timeoutMs,
-    lastWorkTs,
-  });
+  await scheduleLoopRun(ctx, worker, { delayMs: timeoutMs });
   await ctx.db.patch("workers", worker._id, { status: { kind: "idle" } });
 }
 
@@ -242,23 +266,29 @@ async function scheduleLoopRun(
   worker: Doc<"workers">,
   opts: {
     delayMs: number;
-    lastWorkTs?: number | undefined;
+    bumpWorkTs?: true;
     cursor?: Value | undefined;
+    // Set by a wake. Left out, the run has no recorded wait start.
+    waitStartMs?: number;
   },
 ): Promise<void> {
   const state = await getOrCreateWorkerState(ctx, worker);
   const generation = state.generation + 1n;
-  const runnerId = await ctx.scheduler.runAfter(
-    opts.delayMs,
-    internal.loop.loop,
-    { name: worker.name, generation },
-  );
+  const targetTime = Date.now() + opts.delayMs;
+  const runnerId = await ctx.scheduler.runAt(targetTime, internal.loop.loop, {
+    name: worker.name,
+    generation,
+  });
   // The cursor rides along on the patch this already does every iteration.
   // `undefined` leaves the stored cursor as it was.
   await ctx.db.patch("workerState", state._id, {
     generation,
     runnerId,
-    ...(opts.lastWorkTs !== undefined ? { lastWorkTs: opts.lastWorkTs } : {}),
+    ...(opts.bumpWorkTs
+      ? { lastWorkTs: targetTime }
+      : // Ensure lastWork is never beyond when the loop executes
+        { lastWorkTs: Math.min(state.lastWorkTs, targetTime) }),
+    waitStartMs: opts.waitStartMs,
     ...(opts.cursor !== undefined ? { cursor: opts.cursor } : {}),
   });
 
