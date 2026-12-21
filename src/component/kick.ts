@@ -316,10 +316,13 @@ export async function alarm(
   if (!state?.runnerId) return;
   const loop = await ctx.db.system.get("_scheduled_functions", state.runnerId);
   // The runner died (its run failed, or was canceled from outside). Restart
-  // it, as a ping would.
+  // it, as a ping would, but not before a wait the worker mutation asked for.
   if (loop?.state.kind !== "pending") {
     ctx.log.debug(`[alarm] "${worker.name}" restarting a dead loop`);
-    await continueRunning(ctx, worker, 0);
+    const holdMs = Math.max(0, (state.holdUntil ?? 0) - Date.now());
+    await continueRunning(ctx, worker, holdMs, {
+      ...(holdMs > 0 ? { holdUntil: state.holdUntil } : {}),
+    });
     return;
   }
   // The loop has gone back to sleep since this alarm's ping saw it asleep.

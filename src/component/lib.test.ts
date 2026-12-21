@@ -946,6 +946,29 @@ describe("worker component", () => {
       expectNear(newRunner?.scheduledTime, runBy);
     });
 
+    test("an alarm restarting a dead loop keeps a wait the worker asked for", async () => {
+      const t = convexTest(schema, modules);
+      await t.mutation(api.lib.ping, pingArgs());
+      const holdUntil = Date.now() + 10_000;
+      await run(t, async (ctx) => {
+        const w = await getWorker(ctx, "");
+        assert(w);
+        // What the loop does when the worker mutation returns a debounce.
+        await continueRunning(ctx, w, 10_000, { holdUntil });
+      });
+      const held = await docs(t);
+      await run(t, (ctx) => ctx.scheduler.cancel(held.state!.runnerId!));
+
+      vi.setSystemTime(Date.now() + 500);
+      await t.mutation(internal.loop.alarm, { name: "" });
+      const fired = await docs(t);
+      expect(fired.state!.runnerId).not.toBe(held.state!.runnerId);
+      expect(fired.state!.holdUntil).toBe(holdUntil);
+      const newRunner = await runner(t, fired.state!.runnerId!);
+      expect(newRunner?.state.kind).toBe("pending");
+      expectNear(newRunner?.scheduledTime, holdUntil);
+    });
+
     test("wakes immediately if a sleeping worker's previous runner died", async () => {
       const t = convexTest(schema, modules);
       await t.mutation(api.lib.ping, pingArgs());
