@@ -68,6 +68,15 @@ async function alarms(t: T) {
   );
 }
 
+/**
+ * Times set inside a mutation: newer convex-test can run it a millisecond or
+ * so after the fake clock.
+ */
+function expectNear(actual: number | undefined, expected: number) {
+  expect(actual).toBeGreaterThanOrEqual(expected);
+  expect(actual).toBeLessThanOrEqual(expected + 5);
+}
+
 async function runner(t: T, id: Id<"_scheduled_functions">) {
   return run(t, (ctx) => ctx.db.system.get("_scheduled_functions", id));
 }
@@ -618,9 +627,12 @@ describe("worker component", () => {
       const worker = await run(t, (ctx) => getWorker(ctx, ""));
       expect(worker!.status.kind).toBe("idle");
       // A deadline already past gets an alarm for now.
-      expect(
-        (await alarms(t)).map((a) => a.scheduledTime).sort((a, b) => a - b),
-      ).toEqual([Date.now(), imminent]);
+      const times = (await alarms(t))
+        .map((a) => a.scheduledTime)
+        .sort((a, b) => a - b);
+      expect(times).toHaveLength(2);
+      expectNear(times[0], Date.now());
+      expect(times[1]).toBe(imminent);
     });
 
     test("never overshoots runBy when debounceMs is larger than the deadline", async () => {
@@ -781,11 +793,11 @@ describe("worker component", () => {
       });
       await t.mutation(api.lib.ping, pingArgs());
       const start = Date.now();
-      expect((await docs(t)).state!.lastWorkTs).toBe(start + 30_000);
+      expectNear((await docs(t)).state!.lastWorkTs, start + 30_000);
       await t.mutation(api.lib.ping, pingArgs({ runBy: start + 1_000 }));
       vi.setSystemTime(start + 1_000);
       await t.mutation(internal.loop.alarm, { name: "" });
-      expect((await docs(t)).state!.lastWorkTs).toBe(start + 1_000);
+      expectNear((await docs(t)).state!.lastWorkTs, start + 1_000);
     });
 
     test("an alarm leaves a run that's already about due alone", async () => {
@@ -875,7 +887,7 @@ describe("worker component", () => {
       const runner = await run(t, (ctx) =>
         ctx.db.system.get("_scheduled_functions", after!.runnerId!),
       );
-      expect(runner?.scheduledTime).toBe(Date.now());
+      expectNear(runner?.scheduledTime, Date.now());
     });
 
     test("rejects non-finite runBy timestamps", async () => {

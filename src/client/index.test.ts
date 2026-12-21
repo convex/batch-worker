@@ -817,6 +817,18 @@ describe("Confirming read timeoutMs", () => {
   });
 });
 
+/** Fired in this order, each at its deadline or a few ms after. */
+function expectFired(
+  fired: { label: string; at: number }[],
+  expected: [string, number][],
+) {
+  expect(fired.map((f) => f.label)).toEqual(expected.map(([label]) => label));
+  fired.forEach((f, i) => {
+    expect(f.at).toBeGreaterThanOrEqual(expected[i]![1]);
+    expect(f.at).toBeLessThanOrEqual(expected[i]![1] + 5);
+  });
+}
+
 describe("ping with runBy", () => {
   const T0 = Date.UTC(2026, 0, 1, 0, 0, 0);
 
@@ -856,8 +868,8 @@ describe("ping with runBy", () => {
     await t.finishInProgressScheduledFunctions();
     vi.advanceTimersByTime(0);
     await t.finishInProgressScheduledFunctions();
-    expect(await t.query(api.worker.firedTimers, {})).toEqual([
-      { label: "early", at: T0 + 20_000 },
+    expectFired(await t.query(api.worker.firedTimers, {}), [
+      ["early", T0 + 20_000],
     ]);
 
     // At T0 + 60s, "mid" fires.
@@ -865,9 +877,9 @@ describe("ping with runBy", () => {
     await t.finishInProgressScheduledFunctions();
     vi.advanceTimersByTime(0);
     await t.finishInProgressScheduledFunctions();
-    expect(await t.query(api.worker.firedTimers, {})).toEqual([
-      { label: "early", at: T0 + 20_000 },
-      { label: "mid", at: T0 + 60_000 },
+    expectFired(await t.query(api.worker.firedTimers, {}), [
+      ["early", T0 + 20_000],
+      ["mid", T0 + 60_000],
     ]);
 
     // At T0 + 120s, "late" fires.
@@ -875,10 +887,10 @@ describe("ping with runBy", () => {
     await t.finishInProgressScheduledFunctions();
     vi.advanceTimersByTime(0);
     await t.finishInProgressScheduledFunctions();
-    expect(await t.query(api.worker.firedTimers, {})).toEqual([
-      { label: "early", at: T0 + 20_000 },
-      { label: "mid", at: T0 + 60_000 },
-      { label: "late", at: T0 + 120_000 },
+    expectFired(await t.query(api.worker.firedTimers, {}), [
+      ["early", T0 + 20_000],
+      ["mid", T0 + 60_000],
+      ["late", T0 + 120_000],
     ]);
   });
 });
