@@ -921,6 +921,31 @@ describe("worker component", () => {
       expectNear(newRunner?.scheduledTime, runBy);
     });
 
+    test("an alarm restarts a sleeping loop whose runner died", async () => {
+      const t = convexTest(schema, modules);
+      await t.mutation(api.lib.ping, pingArgs());
+      await run(t, async (ctx) => {
+        const w = await getWorker(ctx, "");
+        assert(w);
+        await scheduleWaiting(ctx, w, 60 * 60_000);
+      });
+      const runBy = Date.now() + 10_000;
+      await t.mutation(api.lib.ping, pingArgs({ runBy }));
+      const [alarm] = await alarms(t);
+      // The sleeping run is canceled from outside (the dashboard, say).
+      const asleep = await docs(t);
+      await run(t, (ctx) => ctx.scheduler.cancel(asleep.state!.runnerId!));
+
+      vi.setSystemTime(runBy);
+      await t.mutation(internal.loop.alarm, alarm!.args[0]);
+      const fired = await docs(t);
+      expect(fired.worker!.status.kind).toBe("running");
+      expect(fired.state!.runnerId).not.toBe(asleep.state!.runnerId);
+      const newRunner = await runner(t, fired.state!.runnerId!);
+      expect(newRunner?.state.kind).toBe("pending");
+      expectNear(newRunner?.scheduledTime, runBy);
+    });
+
     test("wakes immediately if a sleeping worker's previous runner died", async () => {
       const t = convexTest(schema, modules);
       await t.mutation(api.lib.ping, pingArgs());

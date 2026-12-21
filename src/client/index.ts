@@ -109,7 +109,8 @@ export async function ping<
      *
      * Note: `runBy` is a scheduling hint and is not stored across runs — your
      * work query must still return `{ kind: "idle", timeoutMs }` for future
-     * work when the loop is already running or wakes earlier.
+     * work when the loop is already running or wakes earlier. If one mutation
+     * adds several deadlines but pings once, pass the earliest.
      */
     runBy?: number;
   },

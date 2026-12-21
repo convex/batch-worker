@@ -297,9 +297,10 @@ async function setAlarm(
 }
 
 /**
- * At a ping's `runBy`: run the loop now if its next run is still later.
- * Usually the loop has already run by then (an earlier alarm, or its own
- * sleep ended at this deadline), so this reads and does nothing.
+ * At a ping's `runBy`: run the loop now if its next run is still later, or if
+ * its runner died. Usually the loop has already run by then (an earlier
+ * alarm, or its own sleep ended at this deadline), so this reads and does
+ * nothing.
  */
 export async function alarm(
   ctx: MutationCtx,
@@ -313,6 +314,14 @@ export async function alarm(
   // Its confirming read saw the deadline's work, so as long as the work query
   // reports future work as `timeoutMs`, nothing was left.
   if (!state?.runnerId) return;
+  const loop = await ctx.db.system.get("_scheduled_functions", state.runnerId);
+  // The runner died (its run failed, or was canceled from outside). Restart
+  // it, as a ping would.
+  if (loop?.state.kind !== "pending") {
+    ctx.log.debug(`[alarm] "${worker.name}" restarting a dead loop`);
+    await continueRunning(ctx, worker, 0);
+    return;
+  }
   // The loop has gone back to sleep since this alarm's ping saw it asleep.
   // Its confirming read ran after that ping committed, so its wake-up already
   // accounts for this deadline (or the work behind it is gone).
@@ -323,9 +332,6 @@ export async function alarm(
   ) {
     return;
   }
-  const loop = await ctx.db.system.get("_scheduled_functions", state.runnerId);
-  // Running right now, or dead (the monitor restarts it).
-  if (loop?.state.kind !== "pending") return;
   const now = Date.now();
   if (loop.scheduledTime <= now + ALARM_SLACK_MS) return;
   // The worker mutation asked for this wait.
