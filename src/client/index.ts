@@ -95,9 +95,14 @@ export async function ping<
      * Optional deadline hint (epoch ms) by which the worker should next run.
      *
      * If the worker is sleeping and already scheduled to wake at or before
-     * `runBy`, this ping is a no-op. If it is idle and `runBy` is more than
-     * 1 second away, the wake-up is scheduled directly for `runBy` instead of
-     * waking immediately.
+     * `runBy`, this ping writes nothing. If it's sleeping past `runBy`, a
+     * small alarm runs the loop at `runBy` instead of waking it now. A fully
+     * idle worker sleeps until `runBy`. A running worker gets an alarm when
+     * `runBy` is sooner than its next run could be (1 second, or
+     * `config.debounceMs` if longer). A wait your worker mutation asked for
+     * with `debounceMs` still stands, and a run already due within about
+     * 250ms isn't moved. If your work query returns a `pollIntervalMs` above
+     * 1 second, a `runBy` within that interval can wait for the next poll.
      *
      * Note: `runBy` is a scheduling hint and is not stored across runs — your
      * work query must still return `{ kind: "idle", timeoutMs }` for future

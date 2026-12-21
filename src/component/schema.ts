@@ -39,5 +39,9 @@ export default defineSchema({
     // so the app's own validators type it. Written on the same patch that
     // schedules the next run. Absent until a batch returns one.
     cursor: v.optional(v.any()),
+    // Set while the pending run is a wait the worker mutation asked for (its
+    // `debounceMs`), to when that wait ends. A `runBy` alarm doesn't cut it
+    // short. Cleared by any other scheduling.
+    holdUntil: v.optional(v.number()),
   }),
 });

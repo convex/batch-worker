@@ -9,6 +9,7 @@ import {
   MONITOR_REFRESH_WITHIN_MS,
   RUNNING_THRESHOLD_MS,
   MONITOR_LAG_MS,
+  ALARM_SLACK_MS,
 } from "./shared.js";
 
 export async function getWorker(ctx: QueryCtx, name: string) {
@@ -106,11 +107,16 @@ export async function ping(
     await ctx.db.replace("workers", worker._id, worker);
   }
   if (worker.status.kind === "running" && args.runBy !== undefined) {
-    // A running loop is at most about a second from its next run, unless the
-    // worker asked it to wait longer. A deadline sooner than that gets an
-    // alarm, which checks the loop when it fires. The ping reads nothing the
-    // loop writes, so it can't conflict with a draining loop.
-    if (args.runBy < Date.now() + RUNNING_THRESHOLD_MS) {
+    // A running loop's next run is at most a second away, or its debounce
+    // after a wake (or a poll interval its query chose). A deadline sooner
+    // than that gets an alarm, which checks the loop when it fires. The ping
+    // reads nothing the loop writes, so it can't conflict with a draining
+    // loop.
+    const horizonMs = Math.max(
+      RUNNING_THRESHOLD_MS,
+      nonNegative(worker.config.debounceMs) ?? DEFAULT_CONFIG.debounceMs,
+    );
+    if (args.runBy < Date.now() + horizonMs) {
       await setAlarm(ctx, worker, args.runBy);
     }
     return;
@@ -238,9 +244,8 @@ async function wake(
     runBy !== undefined ? Math.min(delayMs, Math.max(0, runBy - now)) : delayMs;
   await ctx.db.patch("workers", worker._id, { status: { kind: "running" } });
   // Rescheduling would run at `now + delayMs`; if the pending run is already
-  // sooner than that (or imminent), canceling it would only delay work. When
-  // `runBy` was given, any pending run still reaching here is strictly after
-  // `runBy`, so we replace it rather than overshooting the deadline.
+  // sooner than that (or imminent), canceling it would only delay work. A
+  // `runBy` reaching here has no pending run (fully idle or dead runner).
   if (
     runBy === undefined &&
     loop?.state.kind === "pending" &&
@@ -289,21 +294,17 @@ export async function alarm(ctx: MutationCtx, name: string): Promise<void> {
   const worker = await getWorker(ctx, name);
   if (!worker || worker.status.kind === "stopped") return;
   const state = await ctx.db.get("workerState", worker.stateId);
-  // No runner: the loop went fully idle after this deadline's ping committed,
-  // so it saw the deadline's work and found nothing left.
+  // No runner: the loop went fully idle after this deadline's ping committed.
+  // Its confirming read saw the deadline's work, so as long as the work query
+  // reports future work as `timeoutMs`, nothing was left.
   if (!state?.runnerId) return;
   const loop = await ctx.db.system.get("_scheduled_functions", state.runnerId);
   // Running right now, or dead (the monitor restarts it).
   if (loop?.state.kind !== "pending") return;
   const now = Date.now();
-  if (loop.scheduledTime <= now) return;
-  // A running worker waiting longer than the threshold asked to wait.
-  if (
-    worker.status.kind === "running" &&
-    loop.scheduledTime > now + RUNNING_THRESHOLD_MS
-  ) {
-    return;
-  }
+  if (loop.scheduledTime <= now + ALARM_SLACK_MS) return;
+  // The worker mutation asked for this wait.
+  if (state.holdUntil !== undefined && state.holdUntil > now) return;
   ctx.log.debug(`[alarm] "${worker.name}" running the loop early`);
   await cancelIfPending(ctx, loop._id);
   await continueRunning(ctx, worker, 0);
@@ -316,7 +317,11 @@ export async function continueRunning(
   ctx: MutationCtx,
   worker: Doc<"workers">,
   delayMs: number,
-  opts?: { lastWorkTs?: number | undefined; cursor?: Value | undefined },
+  opts?: {
+    lastWorkTs?: number | undefined;
+    cursor?: Value | undefined;
+    holdUntil?: number | undefined;
+  },
 ): Promise<void> {
   let lastWorkTs = opts?.lastWorkTs;
   if (worker.status.kind !== "running") {
@@ -328,6 +333,7 @@ export async function continueRunning(
     delayMs,
     lastWorkTs,
     cursor: opts?.cursor,
+    holdUntil: opts?.holdUntil,
   });
 }
 
@@ -371,6 +377,7 @@ async function scheduleLoopRun(
     delayMs: number;
     lastWorkTs?: number | undefined;
     cursor?: Value | undefined;
+    holdUntil?: number | undefined;
   },
 ): Promise<void> {
   const state = await getOrCreateWorkerState(ctx, worker);
@@ -387,6 +394,7 @@ async function scheduleLoopRun(
     runnerId,
     ...(opts.lastWorkTs !== undefined ? { lastWorkTs: opts.lastWorkTs } : {}),
     ...(opts.cursor !== undefined ? { cursor: opts.cursor } : {}),
+    holdUntil: opts.holdUntil,
   });
 
   // await ctx.db.patch("workers", worker._id, { status: worker.status });
@@ -419,12 +427,15 @@ export async function ensureMonitored(
   const gracePeriod = Math.min(lag / 2, MONITOR_REFRESH_WITHIN_MS);
   const close =
     state.monitorRunAtMs == null || state.monitorRunAtMs <= now + gracePeriod;
-  if (state.monitorId && !close) return;
-
-  if (state.monitorId) await cancelIfPending(ctx, state.monitorId);
   // Clamp to the future in case loopRunAtMs is stale (e.g. a stuck runner's
   // scheduledTime).
   const desiredAt = Math.max(loopRunAtMs, now) + lag;
+  // Also move it earlier when the loop's next run moved earlier (an alarm or
+  // a ping cutting a long sleep short), or it would trail the old sleep.
+  const late = state.monitorRunAtMs != null && state.monitorRunAtMs > desiredAt;
+  if (state.monitorId && !close && !late) return;
+
+  if (state.monitorId) await cancelIfPending(ctx, state.monitorId);
   const monitorId = await ctx.scheduler.runAt(
     desiredAt,
     internal.monitor.monitor,

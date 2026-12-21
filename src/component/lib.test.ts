@@ -618,10 +618,9 @@ describe("worker component", () => {
       const worker = await run(t, (ctx) => getWorker(ctx, ""));
       expect(worker!.status.kind).toBe("idle");
       // A deadline already past gets an alarm for now.
-      expect((await alarms(t)).map((a) => a.scheduledTime).sort()).toEqual([
-        Date.now(),
-        imminent,
-      ]);
+      expect(
+        (await alarms(t)).map((a) => a.scheduledTime).sort((a, b) => a - b),
+      ).toEqual([Date.now(), imminent]);
     });
 
     test("never overshoots runBy when debounceMs is larger than the deadline", async () => {
@@ -695,17 +694,78 @@ describe("worker component", () => {
     test("an alarm doesn't cut short a wait the worker asked for", async () => {
       const t = convexTest(schema, modules);
       await t.mutation(api.lib.ping, pingArgs());
+      const start = Date.now();
       // The worker mutation asked for a 5s wait.
       await run(t, async (ctx) => {
         const w = await getWorker(ctx, "");
         assert(w);
-        await continueRunning(ctx, w, 5_000);
+        await continueRunning(ctx, w, 5_000, { holdUntil: start + 5_000 });
       });
-      await t.mutation(api.lib.ping, pingArgs({ runBy: Date.now() + 100 }));
+      // Its last second too, when the run is within the running threshold.
+      vi.setSystemTime(start + 4_100);
+      await t.mutation(api.lib.ping, pingArgs({ runBy: start + 4_200 }));
+      expect((await alarms(t)).map((a) => a.scheduledTime)).toEqual([
+        start + 4_200,
+      ]);
       const before = await docs(t);
-      vi.setSystemTime(Date.now() + 100);
+      vi.setSystemTime(start + 4_200);
       await t.mutation(internal.loop.alarm, { name: "" });
       expect(await docs(t)).toEqual(before);
+    });
+
+    test("a running worker on a long debounce still runs by runBy", async () => {
+      const t = convexTest(schema, modules);
+      // A plain ping wakes it with a 20s debounce: running, next run at +20s.
+      await t.mutation(
+        api.lib.ping,
+        pingArgs({ config: { debounceMs: 20_000 } }),
+      );
+      const start = Date.now();
+      await t.mutation(api.lib.ping, pingArgs({ runBy: start + 5_000 }));
+      expect((await alarms(t)).map((a) => a.scheduledTime)).toEqual([
+        start + 5_000,
+      ]);
+      vi.setSystemTime(start + 5_000);
+      await t.mutation(internal.loop.alarm, { name: "" });
+      const state = (await docs(t)).state!;
+      expect((await runner(t, state.runnerId!))?.scheduledTime).toBe(
+        start + 5_000,
+      );
+    });
+
+    test("an alarm leaves a run that's already about due alone", async () => {
+      const t = convexTest(schema, modules);
+      await t.mutation(api.lib.ping, pingArgs());
+      const start = Date.now();
+      await run(t, async (ctx) => {
+        const w = await getWorker(ctx, "");
+        assert(w);
+        await scheduleWaiting(ctx, w, 5_000);
+      });
+      await t.mutation(api.lib.ping, pingArgs({ runBy: start + 4_900 }));
+      const before = await docs(t);
+      vi.setSystemTime(start + 4_900);
+      await t.mutation(internal.loop.alarm, { name: "" });
+      expect(await docs(t)).toEqual(before);
+    });
+
+    test("the monitor follows the loop when an alarm cuts a long sleep short", async () => {
+      const t = convexTest(schema, modules);
+      const start = Date.now();
+      await t.mutation(
+        api.lib.ping,
+        pingArgs({ runBy: start + 24 * 3_600_000 }),
+      );
+      expect((await docs(t)).state!.monitorRunAtMs!).toBeGreaterThan(
+        start + 24 * 3_600_000,
+      );
+      await t.mutation(api.lib.ping, pingArgs({ runBy: start + 20_000 }));
+      vi.setSystemTime(start + 20_000);
+      await t.mutation(internal.loop.alarm, { name: "" });
+      // Trails the new run by the monitor lag, not the old 24h sleep.
+      expect((await docs(t)).state!.monitorRunAtMs!).toBeLessThan(
+        start + 3_600_000,
+      );
     });
 
     test("an alarm does nothing once the loop already runs by then", async () => {

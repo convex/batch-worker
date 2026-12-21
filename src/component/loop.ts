@@ -88,6 +88,8 @@ export const loop = internalMutation({
       await continueRunning(ctx, worker, debounceMs, {
         lastWorkTs: now,
         cursor,
+        // A wait the worker asked for, which `runBy` alarms respect.
+        ...(debounceMs > 0 ? { holdUntil: now + debounceMs } : {}),
       });
       return;
     }

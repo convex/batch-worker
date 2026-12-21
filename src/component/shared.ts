@@ -16,6 +16,11 @@ export const MINUTE = 60 * SECOND;
 // a "waiting" state that a ping can interrupt. Also the boundary between the
 // short cooldown poll and a long sleep.
 export const RUNNING_THRESHOLD_MS = 1 * SECOND;
+/**
+ * A `runBy` alarm leaves a pending run this close alone: moving it would only
+ * cost a run. About a running loop's default poll interval.
+ */
+export const ALARM_SLACK_MS = 250;
 // The monitor is scheduled this long after the loop's next run, so it only
 // fires if the loop fails to run (and reschedule the monitor) on time.
 export const MONITOR_LAG_MS = 60 * SECOND;
