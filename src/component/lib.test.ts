@@ -751,6 +751,23 @@ describe("worker component", () => {
       ]);
     });
 
+    test("a NaN debounce stored earlier doesn't hide a near runBy", async () => {
+      const t = convexTest(schema, modules);
+      await t.mutation(api.lib.ping, pingArgs());
+      await t.mutation(
+        api.lib.ping,
+        pingArgs({ config: { debounceMs: Number.NaN } }),
+      );
+      const start = Date.now();
+      await t.mutation(
+        api.lib.ping,
+        pingArgs({ config: { debounceMs: 0 }, runBy: start + 100 }),
+      );
+      expect((await alarms(t)).map((a) => a.scheduledTime)).toEqual([
+        start + 100,
+      ]);
+    });
+
     test("an alarm cutting a wake debounce short starts the cooldown now", async () => {
       const t = convexTest(schema, modules);
       await t.mutation(

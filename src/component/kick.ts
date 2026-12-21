@@ -116,10 +116,13 @@ export async function ping(
     // than that gets an alarm, which checks the loop when it fires. The ping
     // reads nothing the loop writes, so it can't conflict with a draining
     // loop.
+    // Skips a non-finite stored debounce, which would make this NaN.
     const horizonMs = Math.max(
       RUNNING_THRESHOLD_MS,
-      previousDebounceMs,
-      nonNegative(worker.config.debounceMs) ?? DEFAULT_CONFIG.debounceMs,
+      ...[
+        previousDebounceMs,
+        nonNegative(worker.config.debounceMs) ?? DEFAULT_CONFIG.debounceMs,
+      ].filter(Number.isFinite),
     );
     if (args.runBy < Date.now() + horizonMs) {
       await setAlarm(ctx, worker, args.runBy);
