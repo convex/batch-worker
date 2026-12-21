@@ -140,10 +140,10 @@ export const loop = internalMutation({
 
 /** Runs the loop now if it's still asleep past a ping's `runBy`. See kick.ts. */
 export const alarm = internalMutation({
-  args: { name: v.string() },
+  args: { name: v.string(), generation: v.optional(v.int64()) },
   returns: v.null(),
-  handler: async (ctx, { name }) => {
-    await alarmHelper(ctx, name);
+  handler: async (ctx, { name, generation }) => {
+    await alarmHelper(ctx, name, generation);
     return null;
   },
 });

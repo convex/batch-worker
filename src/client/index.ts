@@ -98,11 +98,14 @@ export async function ping<
      * `runBy`, this ping writes nothing. If it's sleeping past `runBy`, a
      * small alarm runs the loop at `runBy` instead of waking it now. A fully
      * idle worker sleeps until `runBy`. A running worker gets an alarm when
-     * `runBy` is sooner than its next run could be (1 second, or
-     * `config.debounceMs` if longer). A wait your worker mutation asked for
-     * with `debounceMs` still stands, and a run already due within about
-     * 250ms isn't moved. If your work query returns a `pollIntervalMs` above
-     * 1 second, a `runBy` within that interval can wait for the next poll.
+     * `runBy` is sooner than its next run could be (1 second, or the larger
+     * of the stored and new `config.debounceMs` if that's longer). A wait
+     * your worker mutation asked for with `debounceMs` still stands, and a
+     * run already due within about 250ms isn't moved. An alarm also does
+     * nothing if the loop has run and gone back to sleep since its ping, so
+     * work that was cancelled doesn't wake the loop again. If your work query
+     * returns a `pollIntervalMs` above 1 second, a `runBy` within that
+     * interval can wait for the next poll.
      *
      * Note: `runBy` is a scheduling hint and is not stored across runs — your
      * work query must still return `{ kind: "idle", timeoutMs }` for future

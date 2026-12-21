@@ -871,9 +871,19 @@ describe("ping with runBy", () => {
     expectFired(await t.query(api.worker.firedTimers, {}), [
       ["early", T0 + 20_000],
     ]);
+    // The run after a delivery: a stale read, a confirming read, then sleep.
+    vi.advanceTimersByTime(5);
+    await t.finishInProgressScheduledFunctions();
+    const callsAfterEarly = timerQueryCalls;
+    expect(callsAfterEarly).toBe(3);
+
+    // Nothing runs while it sleeps until T0 + 60s.
+    vi.advanceTimersByTime(39_985);
+    await t.finishInProgressScheduledFunctions();
+    expect(timerQueryCalls).toBe(callsAfterEarly);
 
     // At T0 + 60s, "mid" fires.
-    vi.advanceTimersByTime(40_000);
+    vi.advanceTimersByTime(10);
     await t.finishInProgressScheduledFunctions();
     vi.advanceTimersByTime(0);
     await t.finishInProgressScheduledFunctions();
@@ -881,9 +891,19 @@ describe("ping with runBy", () => {
       ["early", T0 + 20_000],
       ["mid", T0 + 60_000],
     ]);
+    // The run after a delivery: a stale read, a confirming read, then sleep.
+    vi.advanceTimersByTime(5);
+    await t.finishInProgressScheduledFunctions();
+    const callsAfterMid = timerQueryCalls;
+    expect(callsAfterMid).toBe(6);
+
+    // And again until T0 + 120s.
+    vi.advanceTimersByTime(59_985);
+    await t.finishInProgressScheduledFunctions();
+    expect(timerQueryCalls).toBe(callsAfterMid);
 
     // At T0 + 120s, "late" fires.
-    vi.advanceTimersByTime(60_000);
+    vi.advanceTimersByTime(10);
     await t.finishInProgressScheduledFunctions();
     vi.advanceTimersByTime(0);
     await t.finishInProgressScheduledFunctions();
@@ -891,6 +911,48 @@ describe("ping with runBy", () => {
       ["early", T0 + 20_000],
       ["mid", T0 + 60_000],
       ["late", T0 + 120_000],
+    ]);
+  });
+
+  test("cancelled timers behind a far one cost one empty run, not one each", async () => {
+    const t = createTest();
+    await t.mutation(api.worker.scheduleTimer, {
+      label: "far",
+      dueAt: T0 + 600_000,
+    });
+    // Five short timers, each earlier than the loop's wake-up, so each ping
+    // sets an alarm. Then all five are cancelled.
+    for (let i = 0; i < 5; i++) {
+      await t.mutation(api.worker.scheduleTimer, {
+        label: `short${i}`,
+        dueAt: T0 + 5_000 + i * 1_000,
+      });
+    }
+    await t.run(async (ctx) => {
+      for (const row of await ctx.db.query("timers").take(10)) {
+        if (row.label !== "far") await ctx.db.delete("timers", row._id);
+      }
+    });
+
+    // The first alarm runs the loop once: a stale read and a confirming read,
+    // then back to sleep until "far". The other four alarms see that the
+    // loop has slept again since their pings and leave it alone.
+    for (let s = 0; s < 12; s++) {
+      vi.advanceTimersByTime(1_000);
+      await t.finishInProgressScheduledFunctions();
+      vi.advanceTimersByTime(0);
+      await t.finishInProgressScheduledFunctions();
+    }
+    expect(timerQueryCalls).toBe(2);
+    expect(await t.query(api.worker.firedTimers, {})).toEqual([]);
+
+    // "far" still fires on time.
+    vi.advanceTimersByTime(588_000);
+    await t.finishInProgressScheduledFunctions();
+    vi.advanceTimersByTime(0);
+    await t.finishInProgressScheduledFunctions();
+    expectFired(await t.query(api.worker.firedTimers, {}), [
+      ["far", T0 + 600_000],
     ]);
   });
 });

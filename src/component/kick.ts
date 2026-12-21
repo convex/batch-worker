@@ -237,7 +237,7 @@ async function wake(
       if (opts?.monitorLagChanged) {
         await ensureMonitored(ctx, worker, loop.scheduledTime);
       }
-      await setAlarm(ctx, worker, runBy);
+      await setAlarm(ctx, worker, runBy, state.generation);
       return;
     }
     // Fully idle, with no runner to recover: sleep until `runBy` rather than
@@ -287,10 +287,12 @@ async function setAlarm(
   ctx: MutationCtx,
   worker: Doc<"workers">,
   runBy: number,
+  generation?: bigint,
 ): Promise<void> {
   ctx.log.debug(`[ping] "${worker.name}" alarm at ${runBy}`);
   await ctx.scheduler.runAt(Math.max(Date.now(), runBy), internal.loop.alarm, {
     name: worker.name,
+    ...(generation !== undefined ? { generation } : {}),
   });
 }
 
@@ -299,7 +301,11 @@ async function setAlarm(
  * Usually the loop has already run by then (an earlier alarm, or its own
  * sleep ended at this deadline), so this reads and does nothing.
  */
-export async function alarm(ctx: MutationCtx, name: string): Promise<void> {
+export async function alarm(
+  ctx: MutationCtx,
+  name: string,
+  generation?: bigint,
+): Promise<void> {
   const worker = await getWorker(ctx, name);
   if (!worker || worker.status.kind === "stopped") return;
   const state = await ctx.db.get("workerState", worker.stateId);
@@ -307,6 +313,16 @@ export async function alarm(ctx: MutationCtx, name: string): Promise<void> {
   // Its confirming read saw the deadline's work, so as long as the work query
   // reports future work as `timeoutMs`, nothing was left.
   if (!state?.runnerId) return;
+  // The loop has gone back to sleep since this alarm's ping saw it asleep.
+  // Its confirming read ran after that ping committed, so its wake-up already
+  // accounts for this deadline (or the work behind it is gone).
+  if (
+    generation !== undefined &&
+    state.generation !== generation &&
+    worker.status.kind === "idle"
+  ) {
+    return;
+  }
   const loop = await ctx.db.system.get("_scheduled_functions", state.runnerId);
   // Running right now, or dead (the monitor restarts it).
   if (loop?.state.kind !== "pending") return;

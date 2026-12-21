@@ -863,6 +863,64 @@ describe("worker component", () => {
       expect(await docs(t)).toEqual(stopped);
     });
 
+    test("an alarm does nothing once the loop has slept again since its ping", async () => {
+      const t = convexTest(schema, modules);
+      await t.mutation(api.lib.ping, pingArgs());
+      await run(t, async (ctx) => {
+        const w = await getWorker(ctx, "");
+        assert(w);
+        await scheduleWaiting(ctx, w, 60 * 60_000);
+      });
+      const asleep = await docs(t);
+      const runBy = Date.now() + 10_000;
+      await t.mutation(api.lib.ping, pingArgs({ runBy }));
+      // The alarm remembers which sleep it was set against.
+      const [alarm] = await alarms(t);
+      expect(alarm!.args).toEqual([
+        { name: "", generation: asleep.state!.generation },
+      ]);
+
+      // The loop ran (another alarm, say), found this deadline's work gone and
+      // went back to its long sleep. Its confirming read covered the deadline.
+      await run(t, async (ctx) => {
+        const w = await getWorker(ctx, "");
+        assert(w);
+        await scheduleWaiting(ctx, w, 60 * 60_000);
+      });
+      const before = await docs(t);
+      expect(before.state!.generation).not.toBe(asleep.state!.generation);
+      vi.setSystemTime(runBy);
+      await t.mutation(internal.loop.alarm, alarm!.args[0]);
+      expect(await docs(t)).toEqual(before);
+    });
+
+    test("an alarm set before a debounced wake still runs the loop by runBy", async () => {
+      const t = convexTest(schema, modules);
+      await t.mutation(
+        api.lib.ping,
+        pingArgs({ config: { debounceMs: 30_000 } }),
+      );
+      await run(t, async (ctx) => {
+        const w = await getWorker(ctx, "");
+        assert(w);
+        await scheduleWaiting(ctx, w, 60 * 60_000);
+      });
+      const runBy = Date.now() + 10_000;
+      await t.mutation(api.lib.ping, pingArgs({ runBy }));
+      const [alarm] = await alarms(t);
+      // A plain ping wakes the loop, but only after its 30s debounce. The
+      // loop hasn't read the deadline's work yet, so the alarm still counts.
+      await t.mutation(api.lib.ping, pingArgs());
+      const woken = await docs(t);
+      expect(woken.worker!.status.kind).toBe("running");
+      vi.setSystemTime(runBy);
+      await t.mutation(internal.loop.alarm, alarm!.args[0]);
+      const fired = await docs(t);
+      const newRunner = await runner(t, fired.state!.runnerId!);
+      expect(newRunner?.state.kind).toBe("pending");
+      expectNear(newRunner?.scheduledTime, runBy);
+    });
+
     test("wakes immediately if a sleeping worker's previous runner died", async () => {
       const t = convexTest(schema, modules);
       await t.mutation(api.lib.ping, pingArgs());
