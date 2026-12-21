@@ -105,6 +105,16 @@ export async function ping(
     }
     await ctx.db.replace("workers", worker._id, worker);
   }
+  if (worker.status.kind === "running" && args.runBy !== undefined) {
+    // A running loop is at most about a second from its next run, unless the
+    // worker asked it to wait longer. A deadline sooner than that gets an
+    // alarm, which checks the loop when it fires. The ping reads nothing the
+    // loop writes, so it can't conflict with a draining loop.
+    if (args.runBy < Date.now() + RUNNING_THRESHOLD_MS) {
+      await setAlarm(ctx, worker, args.runBy);
+    }
+    return;
+  }
   if (worker.status.kind !== "idle") {
     ctx.log.debug(`[ping] "${worker.name}" ${worker.status.kind} — no-op`);
     return;
@@ -204,12 +214,21 @@ async function wake(
       );
       return;
     }
-    // If there is no dead runner to recover and `runBy` is beyond the immediate
-    // wake threshold, schedule directly for `runBy` without waking now.
-    const healthyIdle = !state.runnerId || hasPending;
-    if (healthyIdle && runBy > now + RUNNING_THRESHOLD_MS) {
+    // Asleep past `runBy`: set an alarm for `runBy` rather than moving the
+    // loop's run. Moving it would rewrite `workerState`, which every
+    // concurrent hinted ping has just read, so a burst of earlier deadlines
+    // would conflict with each other.
+    if (hasPending) {
+      if (opts?.monitorLagChanged) {
+        await ensureMonitored(ctx, worker, loop.scheduledTime);
+      }
+      await setAlarm(ctx, worker, runBy);
+      return;
+    }
+    // Fully idle, with no runner to recover: sleep until `runBy` rather than
+    // waking now, unless it's about due.
+    if (!state.runnerId && runBy > now + RUNNING_THRESHOLD_MS) {
       ctx.log.debug(`[wake] "${worker.name}" scheduling wait until ${runBy}`);
-      if (hasPending) await cancelIfPending(ctx, loop._id);
       await scheduleWaiting(ctx, worker, runBy - now);
       return;
     }
@@ -242,6 +261,52 @@ async function wake(
     delayMs: effectiveDelayMs,
     lastWorkTs: now + effectiveDelayMs,
   });
+}
+
+// ── Alarms for `runBy` ─────────────────────────────────────────────────────
+
+/**
+ * Schedule an `alarm` at `runBy`. It's a new scheduled function and nothing
+ * else, so it can't conflict with other pings.
+ */
+async function setAlarm(
+  ctx: MutationCtx,
+  worker: Doc<"workers">,
+  runBy: number,
+): Promise<void> {
+  ctx.log.debug(`[ping] "${worker.name}" alarm at ${runBy}`);
+  await ctx.scheduler.runAt(Math.max(Date.now(), runBy), internal.loop.alarm, {
+    name: worker.name,
+  });
+}
+
+/**
+ * At a ping's `runBy`: run the loop now if its next run is still later.
+ * Usually the loop has already run by then (an earlier alarm, or its own
+ * sleep ended at this deadline), so this reads and does nothing.
+ */
+export async function alarm(ctx: MutationCtx, name: string): Promise<void> {
+  const worker = await getWorker(ctx, name);
+  if (!worker || worker.status.kind === "stopped") return;
+  const state = await ctx.db.get("workerState", worker.stateId);
+  // No runner: the loop went fully idle after this deadline's ping committed,
+  // so it saw the deadline's work and found nothing left.
+  if (!state?.runnerId) return;
+  const loop = await ctx.db.system.get("_scheduled_functions", state.runnerId);
+  // Running right now, or dead (the monitor restarts it).
+  if (loop?.state.kind !== "pending") return;
+  const now = Date.now();
+  if (loop.scheduledTime <= now) return;
+  // A running worker waiting longer than the threshold asked to wait.
+  if (
+    worker.status.kind === "running" &&
+    loop.scheduledTime > now + RUNNING_THRESHOLD_MS
+  ) {
+    return;
+  }
+  ctx.log.debug(`[alarm] "${worker.name}" running the loop early`);
+  await cancelIfPending(ctx, loop._id);
+  await continueRunning(ctx, worker, 0);
 }
 
 // ── Scheduling the loop ────────────────────────────────────────────────────

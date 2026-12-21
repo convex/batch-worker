@@ -13,6 +13,7 @@ import {
 import { api, internal } from "./_generated/api.js";
 import schema from "./schema.js";
 import { modules } from "./setup.test.js";
+import type { Id } from "./_generated/dataModel.js";
 import type { MutationCtx } from "./functions.js";
 import {
   continueRunning,
@@ -45,6 +46,30 @@ const MUTATION = "function://dummyWorkerMutation";
 
 function pingArgs(overrides?: Record<string, unknown>) {
   return { name: "", workQuery: QUERY, workerMutation: MUTATION, ...overrides };
+}
+
+type T = ReturnType<typeof convexTest>;
+
+/** The worker and its state, to check what a call wrote. */
+async function docs(t: T) {
+  return run(t, async (ctx) => {
+    const worker = await getWorker(ctx, "");
+    const state = worker && (await ctx.db.get("workerState", worker.stateId));
+    return { worker, state };
+  });
+}
+
+/** Pending `runBy` alarms. */
+async function alarms(t: T) {
+  return run(t, async (ctx) =>
+    (await ctx.db.system.query("_scheduled_functions").collect()).filter(
+      (f) => f.name.includes("alarm") && f.state.kind === "pending",
+    ),
+  );
+}
+
+async function runner(t: T, id: Id<"_scheduled_functions">) {
+  return run(t, (ctx) => ctx.db.system.get("_scheduled_functions", id));
 }
 
 describe("worker component", () => {
@@ -521,7 +546,7 @@ describe("worker component", () => {
       expect(after!.runnerId).toBe(before!.runnerId);
     });
 
-    test("pulls a sleeping worker earlier without waking it immediately", async () => {
+    test("sets an alarm for an earlier runBy without touching the sleeping loop", async () => {
       const t = convexTest(schema, modules);
       await t.mutation(api.lib.ping, pingArgs());
       await run(t, async (ctx) => {
@@ -529,25 +554,26 @@ describe("worker component", () => {
         assert(w);
         await scheduleWaiting(ctx, w, 60 * 60_000);
       });
-      const before = await run(t, async (ctx) =>
-        getOrCreateWorkerState(ctx, (await getWorker(ctx, ""))!),
-      );
+      const before = await docs(t);
 
       const earlier = Date.now() + 10 * 60_000;
       await t.mutation(api.lib.ping, pingArgs({ runBy: earlier }));
 
-      const worker = await run(t, (ctx) => getWorker(ctx, ""));
-      const after = await run(t, (ctx) => getOrCreateWorkerState(ctx, worker!));
-      expect(worker!.status.kind).toBe("idle");
-      expect(after!.generation > before!.generation).toBe(true);
-      expect(after!.runnerId).not.toBe(before!.runnerId);
-      const oldRunner = await run(t, (ctx) =>
-        ctx.db.system.get("_scheduled_functions", before!.runnerId!),
-      );
+      // Nothing shared was written, so concurrent pings can't conflict.
+      const after = await docs(t);
+      expect(after.worker).toEqual(before.worker);
+      expect(after.state).toEqual(before.state);
+      expect((await alarms(t)).map((a) => a.scheduledTime)).toEqual([earlier]);
+
+      // At `runBy` the alarm runs the loop in place of the hour-long sleep.
+      vi.setSystemTime(earlier);
+      await t.mutation(internal.loop.alarm, { name: "" });
+      const fired = await docs(t);
+      expect(fired.worker!.status.kind).toBe("running");
+      expect(fired.state!.generation > before.state!.generation).toBe(true);
+      const oldRunner = await runner(t, before.state!.runnerId!);
       expect(oldRunner?.state.kind).toBe("canceled");
-      const newRunner = await run(t, (ctx) =>
-        ctx.db.system.get("_scheduled_functions", after!.runnerId!),
-      );
+      const newRunner = await runner(t, fired.state!.runnerId!);
       expect(newRunner?.state.kind).toBe("pending");
       expect(newRunner?.scheduledTime).toBe(earlier);
     });
@@ -576,7 +602,7 @@ describe("worker component", () => {
       expect(runner?.scheduledTime).toBe(runBy);
     });
 
-    test("wakes immediately when runBy is imminent or in the past", async () => {
+    test("sets an alarm when runBy is imminent or already past", async () => {
       const t = convexTest(schema, modules);
       await t.mutation(api.lib.ping, pingArgs());
       await run(t, async (ctx) => {
@@ -585,13 +611,17 @@ describe("worker component", () => {
         await scheduleWaiting(ctx, w, 60_000);
       });
 
-      await t.mutation(
-        api.lib.ping,
-        pingArgs({ runBy: Date.now() + RUNNING_THRESHOLD_MS / 2 }),
-      );
+      const imminent = Date.now() + RUNNING_THRESHOLD_MS / 2;
+      await t.mutation(api.lib.ping, pingArgs({ runBy: imminent }));
+      await t.mutation(api.lib.ping, pingArgs({ runBy: Date.now() - 5_000 }));
 
       const worker = await run(t, (ctx) => getWorker(ctx, ""));
-      expect(worker!.status.kind).toBe("running");
+      expect(worker!.status.kind).toBe("idle");
+      // A deadline already past gets an alarm for now.
+      expect((await alarms(t)).map((a) => a.scheduledTime).sort()).toEqual([
+        Date.now(),
+        imminent,
+      ]);
     });
 
     test("never overshoots runBy when debounceMs is larger than the deadline", async () => {
@@ -602,35 +632,25 @@ describe("worker component", () => {
       // schedules at +5s, not +20s.
       const firstRunBy = Date.now() + 5_000;
       await t.mutation(api.lib.ping, pingArgs({ config, runBy: firstRunBy }));
-      const worker1 = await run(t, (ctx) => getWorker(ctx, ""));
-      const state1 = await run(t, (ctx) =>
-        getOrCreateWorkerState(ctx, worker1!),
+      const first = await docs(t);
+      expect(first.worker!.status.kind).toBe("idle");
+      expect((await runner(t, first.state!.runnerId!))?.scheduledTime).toBe(
+        firstRunBy,
       );
-      const runner1 = await run(t, (ctx) =>
-        ctx.db.system.get("_scheduled_functions", state1!.runnerId!),
-      );
-      expect(worker1!.status.kind).toBe("idle");
-      expect(runner1?.scheduledTime).toBe(firstRunBy);
 
-      // Imminent runBy 500ms out (< 1s threshold, < 20s debounceMs):
-      // wakes and caps delay at +500ms instead of +20s.
+      // Imminent runBy 500ms out (< 1s threshold, < 20s debounceMs): an alarm
+      // at +500ms, not a wake-up after the 20s debounce.
       const imminentRunBy = Date.now() + 500;
       await t.mutation(
         api.lib.ping,
         pingArgs({ config, runBy: imminentRunBy }),
       );
-      const worker2 = await run(t, (ctx) => getWorker(ctx, ""));
-      const state2 = await run(t, (ctx) =>
-        getOrCreateWorkerState(ctx, worker2!),
-      );
-      const runner2 = await run(t, (ctx) =>
-        ctx.db.system.get("_scheduled_functions", state2!.runnerId!),
-      );
-      expect(worker2!.status.kind).toBe("running");
-      expect(runner2?.scheduledTime).toBe(imminentRunBy);
+      expect((await alarms(t)).map((a) => a.scheduledTime)).toEqual([
+        imminentRunBy,
+      ]);
     });
 
-    test("replaces an imminent idle runner if runBy is even earlier", async () => {
+    test("sets an alarm when an imminent idle runner is still later than runBy", async () => {
       const t = convexTest(schema, modules);
       await t.mutation(api.lib.ping, pingArgs());
       await run(t, async (ctx) => {
@@ -641,14 +661,79 @@ describe("worker component", () => {
 
       const earlier = Date.now() + 100;
       await t.mutation(api.lib.ping, pingArgs({ runBy: earlier }));
+      expect((await alarms(t)).map((a) => a.scheduledTime)).toEqual([earlier]);
+    });
 
-      const worker = await run(t, (ctx) => getWorker(ctx, ""));
-      const state = await run(t, (ctx) => getOrCreateWorkerState(ctx, worker!));
-      const runner = await run(t, (ctx) =>
-        ctx.db.system.get("_scheduled_functions", state!.runnerId!),
+    test("a running worker gets an alarm for a deadline within the running threshold", async () => {
+      const t = convexTest(schema, modules);
+      await t.mutation(api.lib.ping, pingArgs());
+      // Running, next run in 800ms: the loop stays running for short waits.
+      await run(t, async (ctx) => {
+        const w = await getWorker(ctx, "");
+        assert(w);
+        await continueRunning(ctx, w, 800);
+      });
+      const before = await docs(t);
+
+      await t.mutation(api.lib.ping, pingArgs({ runBy: Date.now() + 100 }));
+      // Beyond the threshold, a running loop will look again before then.
+      await t.mutation(api.lib.ping, pingArgs({ runBy: Date.now() + 5_000 }));
+      expect((await alarms(t)).map((a) => a.scheduledTime)).toEqual([
+        Date.now() + 100,
+      ]);
+      // The pings wrote nothing the loop writes.
+      expect(await docs(t)).toEqual(before);
+
+      vi.setSystemTime(Date.now() + 100);
+      await t.mutation(internal.loop.alarm, { name: "" });
+      const state = (await docs(t)).state!;
+      expect((await runner(t, state.runnerId!))?.scheduledTime).toBe(
+        Date.now(),
       );
-      expect(worker!.status.kind).toBe("running");
-      expect(runner?.scheduledTime).toBeLessThanOrEqual(earlier);
+    });
+
+    test("an alarm doesn't cut short a wait the worker asked for", async () => {
+      const t = convexTest(schema, modules);
+      await t.mutation(api.lib.ping, pingArgs());
+      // The worker mutation asked for a 5s wait.
+      await run(t, async (ctx) => {
+        const w = await getWorker(ctx, "");
+        assert(w);
+        await continueRunning(ctx, w, 5_000);
+      });
+      await t.mutation(api.lib.ping, pingArgs({ runBy: Date.now() + 100 }));
+      const before = await docs(t);
+      vi.setSystemTime(Date.now() + 100);
+      await t.mutation(internal.loop.alarm, { name: "" });
+      expect(await docs(t)).toEqual(before);
+    });
+
+    test("an alarm does nothing once the loop already runs by then", async () => {
+      const t = convexTest(schema, modules);
+      await t.mutation(api.lib.ping, pingArgs());
+      await run(t, async (ctx) => {
+        const w = await getWorker(ctx, "");
+        assert(w);
+        await scheduleWaiting(ctx, w, 60_000);
+      });
+      const runBy = Date.now() + 10_000;
+      await t.mutation(api.lib.ping, pingArgs({ runBy }));
+      // Something else moved the loop's run to before the deadline.
+      await run(t, async (ctx) => {
+        const w = await getWorker(ctx, "");
+        assert(w);
+        await scheduleWaiting(ctx, w, 5_000);
+      });
+      const before = await docs(t);
+      vi.setSystemTime(runBy);
+      await t.mutation(internal.loop.alarm, { name: "" });
+      expect(await docs(t)).toEqual(before);
+
+      // A stopped worker stays stopped.
+      await t.mutation(api.lib.stop, { name: "" });
+      const stopped = await docs(t);
+      await t.mutation(internal.loop.alarm, { name: "" });
+      expect(await docs(t)).toEqual(stopped);
     });
 
     test("wakes immediately if a sleeping worker's previous runner died", async () => {

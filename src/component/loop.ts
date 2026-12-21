@@ -2,6 +2,7 @@ import { v, type Value } from "convex/values";
 import type { FunctionHandle } from "convex/server";
 import { internalMutation } from "./functions.js";
 import {
+  alarm as alarmHelper,
   continueRunning,
   getWorker,
   getOrCreateWorkerState,
@@ -132,5 +133,15 @@ export const loop = internalMutation({
     // ── No work and no time to retry, so go fully idle. ──
     await goIdle(ctx, worker, state);
     ctx.log.debug(`[loop] "${name}" → idle`);
+  },
+});
+
+/** Runs the loop now if it's still asleep past a ping's `runBy`. See kick.ts. */
+export const alarm = internalMutation({
+  args: { name: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { name }) => {
+    await alarmHelper(ctx, name);
+    return null;
   },
 });
