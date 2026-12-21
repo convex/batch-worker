@@ -733,6 +733,44 @@ describe("worker component", () => {
       );
     });
 
+    test("lowering debounceMs doesn't hide a pending wake from runBy", async () => {
+      const t = convexTest(schema, modules);
+      // Woken with a 20s debounce: running, next run at +20s.
+      await t.mutation(
+        api.lib.ping,
+        pingArgs({ config: { debounceMs: 20_000 } }),
+      );
+      const start = Date.now();
+      // Lowers it and asks for +5s in the same ping.
+      await t.mutation(
+        api.lib.ping,
+        pingArgs({ config: { debounceMs: 0 }, runBy: start + 5_000 }),
+      );
+      expect((await alarms(t)).map((a) => a.scheduledTime)).toEqual([
+        start + 5_000,
+      ]);
+    });
+
+    test("an alarm cutting a wake debounce short starts the cooldown now", async () => {
+      const t = convexTest(schema, modules);
+      await t.mutation(
+        api.lib.ping,
+        pingArgs({ config: { debounceMs: 30_000 } }),
+      );
+      // Fully idle, then a plain ping wakes it with the 30s debounce.
+      await run(t, async (ctx) => {
+        const w = (await getWorker(ctx, ""))!;
+        await goIdle(ctx, w, await getOrCreateWorkerState(ctx, w));
+      });
+      await t.mutation(api.lib.ping, pingArgs());
+      const start = Date.now();
+      expect((await docs(t)).state!.lastWorkTs).toBe(start + 30_000);
+      await t.mutation(api.lib.ping, pingArgs({ runBy: start + 1_000 }));
+      vi.setSystemTime(start + 1_000);
+      await t.mutation(internal.loop.alarm, { name: "" });
+      expect((await docs(t)).state!.lastWorkTs).toBe(start + 1_000);
+    });
+
     test("an alarm leaves a run that's already about due alone", async () => {
       const t = convexTest(schema, modules);
       await t.mutation(api.lib.ping, pingArgs());

@@ -89,6 +89,10 @@ export async function ping(
     return;
   }
 
+  // The debounce a pending wake may have been scheduled with, before this
+  // ping changes it.
+  const previousDebounceMs =
+    nonNegative(worker.config.debounceMs) ?? DEFAULT_CONFIG.debounceMs;
   const monitorLagChanged =
     args.config !== undefined &&
     args.config.monitorLagMs !== worker.config.monitorLagMs;
@@ -114,6 +118,7 @@ export async function ping(
     // loop.
     const horizonMs = Math.max(
       RUNNING_THRESHOLD_MS,
+      previousDebounceMs,
       nonNegative(worker.config.debounceMs) ?? DEFAULT_CONFIG.debounceMs,
     );
     if (args.runBy < Date.now() + horizonMs) {
@@ -177,6 +182,7 @@ export async function stop(ctx: MutationCtx, name: string): Promise<void> {
     await ctx.db.patch("workerState", state._id, {
       runnerId: undefined,
       generation: state.generation + 1n,
+      holdUntil: undefined,
     });
   }
   await cancelMonitor(ctx, state);
@@ -307,7 +313,11 @@ export async function alarm(ctx: MutationCtx, name: string): Promise<void> {
   if (state.holdUntil !== undefined && state.holdUntil > now) return;
   ctx.log.debug(`[alarm] "${worker.name}" running the loop early`);
   await cancelIfPending(ctx, loop._id);
-  await continueRunning(ctx, worker, 0);
+  // A wake's debounce set `lastWorkTs` to when it would have run. Cutting it
+  // short starts the cooldown now, or the loop would poll until then.
+  await continueRunning(ctx, worker, 0, {
+    lastWorkTs: Math.min(state.lastWorkTs, now),
+  });
 }
 
 // ── Scheduling the loop ────────────────────────────────────────────────────
@@ -365,6 +375,7 @@ export async function goIdle(
   await ctx.db.patch("workerState", state._id, {
     generation: state.generation + 1n,
     runnerId: undefined,
+    holdUntil: undefined,
   });
   await cancelMonitor(ctx, state);
   await ctx.db.patch("workers", worker._id, { status: { kind: "idle" } });
