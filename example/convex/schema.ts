@@ -2,16 +2,11 @@ import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
 
 export default defineSchema({
-  // A simple work queue: each row is one event to be summed.
-  //
-  // `insertedAt` is written as `ctx.db.vars.commitTs` and resolves, when the
-  // writing mutation commits, to an int64 ordered by commit order. Indexed so
-  // the worker can resume from the cursor it last returned instead of scanning
-  // from the front of the table every batch.
+  // A simple work queue: each row is one event to be summed. The worker
+  // deletes rows as it processes them.
   events: defineTable({
     value: v.number(),
-    insertedAt: v.commitTs(),
-  }).index("insertedAt", ["insertedAt"]),
+  }),
   // A singleton holding the running total, updated by the worker.
   totals: defineTable({
     key: v.string(),
@@ -32,8 +27,7 @@ export default defineSchema({
     startedAt: v.optional(v.number()),
     response: v.optional(v.string()),
     outputTokens: v.optional(v.number()),
-    // The index covers the state *and* the timestamp, so the scan for pending
-    // requests can start from a cursor within the pending range.
+    // The worker scans the "pending" range in commit order.
   }).index("state_updatedAt", ["state", "updatedAt"]),
 
   // --- Serial denormalized-aggregate updates (see aggregates.ts) ---

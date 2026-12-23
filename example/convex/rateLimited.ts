@@ -60,8 +60,8 @@ export const submitRequest = mutation({
       prompt,
       inputTokens,
       state: "pending",
-      // Lets the worker cursor through pending requests in commit order rather
-      // than rescanning from the front of the range.
+      // Orders pending requests by commit, so they're claimed first-come,
+      // first-served.
       updatedAt: ctx.db.vars.commitTs,
     });
     await ping(ctx, components.batchWorker, worker);
@@ -76,20 +76,16 @@ const { vQueryArgs, vQueryReturns, vMutationArgs, vMutationReturns } =
 export const getBatch = internalQuery({
   args: vQueryArgs,
   returns: vQueryReturns,
-  handler: async (ctx, { cursor }) => {
+  handler: async (ctx) => {
     // TODO: also pick up "started" requests whose action never reported back
     // (e.g. `startedAt` older than some timeout) so a crashed batch isn't
-    // stranded. That scan walks the (small) "started" range, so it doesn't use
-    // the cursor. Left out here to keep the example focused.
+    // stranded. Left out here to keep the example focused.
     //
-    // Nothing is deleted here — requests are patched from "pending" to
-    // "started" — but patching a row out of the pending range leaves a
-    // tombstone there just the same, so the cursor still earns its keep.
+    // The worker patches requests it claims from "pending" to "started", moving
+    // them out of this range, so the front of it is always the next batch.
     const pending = await ctx.db
       .query("llmRequests")
-      .withIndex("state_updatedAt", (q) =>
-        q.eq("state", "pending").gte("updatedAt", cursor ?? 0n),
-      )
+      .withIndex("state_updatedAt", (q) => q.eq("state", "pending"))
       .take(BATCH_SIZE);
     if (pending.length === 0) {
       return { kind: "idle" as const };
@@ -99,8 +95,6 @@ export const getBatch = internalQuery({
       batch: {
         ids: pending.map((r) => r._id),
       },
-      // Rows come back in commit order, so the last one is how far we got.
-      cursor: pending.at(-1)!.updatedAt,
     };
   },
 });
@@ -251,27 +245,15 @@ export const listRequests = query({
 export const stats = query({
   args: {},
   handler: async (ctx) => {
-    const count = async (state: "started" | "finished") =>
+    const count = async (state: "pending" | "started" | "finished") =>
       (
         await ctx.db
           .query("llmRequests")
           .withIndex("state_updatedAt", (q) => q.eq("state", state))
           .take(500)
       ).length;
-    // The pending count reads from the worker's cursor, like the work query.
-    const from = ((await ctx.runQuery(components.batchWorker.lib.getCursor, {
-      name: WORKER,
-    })) ?? 0n) as bigint;
-    const pending = (
-      await ctx.db
-        .query("llmRequests")
-        .withIndex("state_updatedAt", (q) =>
-          q.eq("state", "pending").gte("updatedAt", from),
-        )
-        .take(500)
-    ).length;
     return {
-      pending,
+      pending: await count("pending"),
       started: await count("started"),
       finished: await count("finished"),
     };

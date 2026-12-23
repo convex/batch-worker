@@ -21,10 +21,7 @@ const BATCH_SIZE = 10;
 export const addEvent = mutation({
   args: { value: v.number() },
   handler: async (ctx, { value }) => {
-    // `db.vars.commitTs` resolves to this mutation's commit timestamp. Every row
-    // a mutation writes shares one value, and nothing can commit later with a
-    // smaller one, which is what makes it safe to use as a cursor.
-    await ctx.db.insert("events", { value, insertedAt: ctx.db.vars.commitTs });
+    await ctx.db.insert("events", { value });
     await ping(ctx, components.batchWorker, {
       name: WORKER,
       workQuery: internal.example.getBatch,
@@ -43,24 +40,16 @@ const { vQueryArgs, vQueryReturns, vMutationArgs, vMutationReturns } =
 export const getBatch = internalQuery({
   args: vQueryArgs,
   returns: vQueryReturns,
-  handler: async (ctx, { cursor }) => {
-    // Pick up where the last batch stopped, skipping the tombstone every row
-    // we deleted left at the front of the table. `gte` because the cursor is
-    // inclusive: everything one mutation inserts shares a commit timestamp,
-    // and a batch can end mid-tie.
-    const events = await ctx.db
-      .query("events")
-      .withIndex("insertedAt", (q) => q.gte("insertedAt", cursor ?? 0n))
-      .take(BATCH_SIZE);
+  handler: async (ctx) => {
+    // The worker deletes what it processes, so the front of the table is always
+    // the next batch. No cursor needed.
+    const events = await ctx.db.query("events").take(BATCH_SIZE);
     if (events.length === 0) {
       return { kind: "idle" as const };
     }
     return {
       kind: "work" as const,
       batch: { ids: events.map((e) => e._id) },
-      // Rows come back in commit order, so the last one is how far we got.
-      // The component commits this with the batch and hands it back above.
-      cursor: events.at(-1)!.insertedAt,
     };
   },
 });
@@ -111,17 +100,8 @@ export const getTotals = query({
       .query("totals")
       .withIndex("key", (q) => q.eq("key", "all"))
       .unique();
-    // Events left in the queue waiting for the worker to pick them up. Reading
-    // from the worker's cursor keeps this off the tombstones too.
-    const from = ((await ctx.runQuery(components.batchWorker.lib.getCursor, {
-      name: WORKER,
-    })) ?? 0n) as bigint;
-    const pending = (
-      await ctx.db
-        .query("events")
-        .withIndex("insertedAt", (q) => q.gte("insertedAt", from))
-        .take(1000)
-    ).length;
+    // Events left in the queue waiting for the worker to pick them up.
+    const pending = (await ctx.db.query("events").take(1000)).length;
     return {
       total: totals?.total ?? 0,
       count: totals?.count ?? 0,

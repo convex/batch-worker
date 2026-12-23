@@ -62,8 +62,8 @@ export const status = query({
 
 /**
  * The cursor this worker last committed, or `null` if it doesn't have one.
- * Read it when your own queries want to scan the same range the worker does
- * (e.g. counting work still pending), so they skip the same tombstones.
+ * Read it when your own queries want to scan the same range the worker does,
+ * e.g. counting work still pending past it.
  */
 export const getCursor = query({
   args: { name: v.string() },
