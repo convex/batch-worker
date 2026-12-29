@@ -34,6 +34,18 @@ export const monitor = internalMutation({
       (await ctx.db.system.get("_scheduled_functions", state.runnerId));
     const now = Date.now();
 
+    // If the stored monitor is due, it's this run. Forget it, so nothing below
+    // cancels it: a running mutation sees its own job as "pending", and
+    // canceling it throws, which would roll back the recovery.
+    if (state.monitorRunAtMs != null && state.monitorRunAtMs <= now) {
+      delete state.monitorId;
+      delete state.monitorRunAtMs;
+      await ctx.db.patch("workerState", state._id, {
+        monitorId: undefined,
+        monitorRunAtMs: undefined,
+      });
+    }
+
     // A run the scheduler keeps retrying after system failures stays "pending"
     // at its original scheduledTime; it must be canceled and replaced or the
     // worker stays wedged (pings no-op in every status). This can happen while
