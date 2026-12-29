@@ -13,6 +13,7 @@ import {
 import { api, internal } from "./_generated/api.js";
 import schema from "./schema.js";
 import { modules } from "./setup.test.js";
+import type { Id } from "./_generated/dataModel.js";
 import type { MutationCtx } from "./functions.js";
 import {
   continueRunning,
@@ -331,6 +332,72 @@ describe("worker component", () => {
     expect(worker.status.kind).toBe("stopped");
     const state = await run(t, (ctx) => getOrCreateWorkerState(ctx, worker));
     expect(state!.monitorId).toBeUndefined();
+  });
+
+  // While a scheduled mutation runs, it sees its own job as "pending", and
+  // canceling that job throws since convex 1.50. convex-test marks the job
+  // "inProgress" when it runs it, so these call the monitor directly once its
+  // job is due.
+  describe("monitor running as its own scheduled job", () => {
+    async function runDueMonitor(
+      setup: (
+        ctx: MutationCtx,
+        runnerId: Id<"_scheduled_functions">,
+      ) => unknown,
+    ) {
+      const t = convexTest(schema, modules);
+      await t.mutation(api.lib.ping, pingArgs());
+      const getState = () =>
+        run(t, async (ctx) =>
+          getOrCreateWorkerState(ctx, (await getWorker(ctx, ""))!),
+        );
+      const before = await getState();
+      await run(t, async (ctx) => {
+        await setup(ctx, before.runnerId!);
+      });
+      vi.setSystemTime(before.monitorRunAtMs!);
+      await t.mutation(internal.monitor.monitor, { name: "" });
+      const own = await run(t, (ctx) =>
+        ctx.db.system.get("_scheduled_functions", before.monitorId!),
+      );
+      expect(own?.state.kind).toBe("pending");
+      return { before, after: await getState() };
+    }
+
+    test("restarts a dead loop", async () => {
+      const { before, after } = await runDueMonitor((ctx, runnerId) =>
+        ctx.scheduler.cancel(runnerId),
+      );
+      expect(after.runnerId).not.toBe(before.runnerId);
+      expect(after.monitorId).not.toBe(before.monitorId);
+      expect(after.monitorRunAtMs).toBeGreaterThan(Date.now());
+    });
+
+    test("re-arms behind a loop that is still scheduled", async () => {
+      const { before, after } = await runDueMonitor(async (ctx, runnerId) => {
+        const later = await ctx.scheduler.runAfter(
+          60 * 60 * 1000,
+          internal.loop.loop,
+          { name: "", generation: 1n },
+        );
+        await ctx.scheduler.cancel(runnerId);
+        const worker = (await getWorker(ctx, ""))!;
+        await ctx.db.patch("workerState", worker.stateId, { runnerId: later });
+      });
+      expect(after.generation).toBe(before.generation);
+      expect(after.monitorId).not.toBe(before.monitorId);
+      expect(after.monitorRunAtMs).toBeGreaterThan(Date.now());
+    });
+
+    test("clears itself once the worker is idle", async () => {
+      const { after } = await runDueMonitor(async (ctx, runnerId) => {
+        await ctx.scheduler.cancel(runnerId);
+        const worker = (await getWorker(ctx, ""))!;
+        await ctx.db.patch("workers", worker._id, { status: { kind: "idle" } });
+      });
+      expect(after.monitorId).toBeUndefined();
+      expect(after.monitorRunAtMs).toBeUndefined();
+    });
   });
 
   // A loop run the scheduler keeps retrying after system failures stays
